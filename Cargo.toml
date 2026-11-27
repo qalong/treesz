@@ -1,0 +1,18 @@
+[package]
+name = "treesz"
+version = "0.1.0"
+edition = "2024"
+description = "TreeSZ - a fast, compact directory size analyzer built with Rust and GPUI"
+
+[dependencies]
+gpui-kit = "0.11.0"
+rayon = "1.10"
+rfd = "0.15"
+raw-window-handle = "0.6"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 4
+panic = "abort"
+strip = "symbols"
