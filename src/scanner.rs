@@ -1,5 +1,5 @@
 use rayon::prelude::*;
-use std::fs;
+use std::fs::{self, DirEntry, Metadata};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -43,6 +43,24 @@ impl FsNode {
             failed,
         }
     }
+
+    fn file(path: PathBuf, metadata: &Metadata) -> Self {
+        Self {
+            name: path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_string_lossy().into_owned()),
+            path,
+            size: metadata.len(),
+            files: 1,
+            dirs: 0,
+            modified: metadata.modified().ok(),
+            accessed: metadata.accessed().ok(),
+            is_dir: false,
+            children: Vec::new(),
+            failed: false,
+        }
+    }
 }
 
 /// Shared, thread safe scan controls and progress counters.
@@ -80,80 +98,122 @@ impl ScanHandle {
     }
 }
 
+/// Counters accumulated by one rayon task per directory.
+///
+/// Flushing once per directory instead of once per file removes millions of
+/// contended atomic read-modify-write operations on large scans.
+#[derive(Default)]
+struct Counters {
+    scanned: u64,
+    bytes: u64,
+    errors: u64,
+}
+
+impl Counters {
+    fn merge(&mut self, other: Counters) {
+        self.scanned += other.scanned;
+        self.bytes += other.bytes;
+        self.errors += other.errors;
+    }
+
+    fn flush(&self, handle: &ScanHandle) {
+        if self.scanned != 0 {
+            handle.scanned.fetch_add(self.scanned, Ordering::Relaxed);
+        }
+        if self.bytes != 0 {
+            handle.bytes.fetch_add(self.bytes, Ordering::Relaxed);
+        }
+        if self.errors != 0 {
+            handle.errors.fetch_add(self.errors, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Spawning a rayon task for every tiny directory costs more than it saves.
+/// Directories with fewer entries are walked sequentially.
+const PAR_THRESHOLD: usize = 32;
+
 /// Scan `root` in parallel and return the complete tree.
 ///
 /// Symlinks are never followed (they are counted as small files), which keeps
-/// the scan both safe from cycles and fast.
+/// the scan both safe from cycles and fast. Directory-entry metadata returned
+/// by the OS is reused instead of re-stat'ing every path, which is the main
+/// reason this is much faster than a naive `symlink_metadata` per file.
 pub fn scan(root: &Path, handle: &ScanHandle) -> FsNode {
-    let mut node = scan_path(root, handle);
+    let (mut node, counters) = scan_dir(root, None, handle);
+    counters.flush(handle);
     // Give the root a descriptive label in the tree.
     node.name = root.to_string_lossy().into_owned();
     node
 }
 
-fn scan_path(path: &Path, handle: &ScanHandle) -> FsNode {
+/// Scan a directory. `metadata` is supplied when the caller already obtained
+/// it from a `DirEntry`, avoiding a second filesystem lookup.
+fn scan_dir(path: &Path, metadata: Option<Metadata>, handle: &ScanHandle) -> (FsNode, Counters) {
+    let mut counters = Counters::default();
     if handle.is_cancelled() {
-        return FsNode::dir(path, None, None, false);
+        return (FsNode::dir(path, None, None, false), counters);
     }
 
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(_) => {
-            handle.scanned.fetch_add(1, Ordering::Relaxed);
-            handle.errors.fetch_add(1, Ordering::Relaxed);
-            let mut node = FsNode::dir(path, None, None, true);
-            node.is_dir = false;
-            return node;
-        }
+    let metadata = match metadata {
+        Some(meta) => meta,
+        None => match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(_) => {
+                counters.scanned = 1;
+                counters.errors = 1;
+                let mut node = FsNode::dir(path, None, None, true);
+                node.is_dir = false;
+                return (node, counters);
+            }
+        },
     };
     let modified = metadata.modified().ok();
     let accessed = metadata.accessed().ok();
 
     if !metadata.is_dir() {
-        let size = metadata.len();
-        handle.scanned.fetch_add(1, Ordering::Relaxed);
-        handle.bytes.fetch_add(size, Ordering::Relaxed);
-        return FsNode {
-            name: path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.to_string_lossy().into_owned()),
-            path: path.to_path_buf(),
-            size,
-            files: 1,
-            dirs: 0,
-            modified,
-            accessed,
-            is_dir: false,
-            children: Vec::new(),
-            failed: false,
-        };
+        counters.scanned = 1;
+        counters.bytes = metadata.len();
+        return (FsNode::file(path.to_path_buf(), &metadata), counters);
     }
 
     let read_dir = match fs::read_dir(path) {
         Ok(read_dir) => read_dir,
         Err(_) => {
-            handle.scanned.fetch_add(1, Ordering::Relaxed);
-            handle.errors.fetch_add(1, Ordering::Relaxed);
-            return FsNode::dir(path, modified, accessed, true);
+            counters.scanned = 1;
+            counters.errors = 1;
+            return (FsNode::dir(path, modified, accessed, true), counters);
         }
     };
 
-    let entries: Vec<PathBuf> = read_dir.filter_map(|entry| entry.ok().map(|e| e.path())).collect();
+    counters.scanned = 1;
+    let mut entries: Vec<DirEntry> = Vec::new();
+    for entry in read_dir {
+        match entry {
+            Ok(entry) => entries.push(entry),
+            Err(_) => counters.errors += 1,
+        }
+    }
 
-    let mut children: Vec<FsNode> = entries
-        .par_iter()
-        .filter_map(|child| {
-            if handle.is_cancelled() {
-                return None;
-            }
-            Some(scan_path(child, handle))
-        })
-        .collect();
+    let scanned: Vec<(FsNode, Counters)> = if entries.len() >= PAR_THRESHOLD {
+        entries
+            .par_iter()
+            .filter_map(|entry| scan_entry(entry, handle))
+            .collect()
+    } else {
+        entries
+            .iter()
+            .filter_map(|entry| scan_entry(entry, handle))
+            .collect()
+    };
 
-    handle.scanned.fetch_add(1, Ordering::Relaxed);
-
-    children.retain(|child| !child.failed || child.is_dir);
+    let mut children = Vec::with_capacity(scanned.len());
+    for (child, child_counters) in scanned {
+        counters.merge(child_counters);
+        if !child.failed || child.is_dir {
+            children.push(child);
+        }
+    }
 
     let mut size = 0u64;
     let mut files = 0u64;
@@ -172,7 +232,61 @@ fn scan_path(path: &Path, handle: &ScanHandle) -> FsNode {
     node.files = files;
     node.dirs = dirs;
     node.children = children;
-    node
+    (node, counters)
+}
+
+fn scan_entry(entry: &DirEntry, handle: &ScanHandle) -> Option<(FsNode, Counters)> {
+    if handle.is_cancelled() {
+        return None;
+    }
+
+    let path = entry.path();
+    // `file_type` comes from the directory enumeration on Windows, so it is
+    // free. It also never follows symlinks — important for cycle safety.
+    let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+    if is_dir {
+        // `entry.metadata()` reuses the OS directory-entry buffer; no extra
+        // stat call for directories either.
+        let metadata = match entry.metadata() {
+            Ok(meta) => meta,
+            Err(_) => {
+                return Some((
+                    FsNode::dir(&path, None, None, true),
+                    Counters {
+                        scanned: 1,
+                        errors: 1,
+                        ..Counters::default()
+                    },
+                ));
+            }
+        };
+        return Some(scan_dir(&path, Some(metadata), handle));
+    }
+
+    let metadata = match entry.metadata() {
+        Ok(meta) => meta,
+        Err(_) => {
+            let mut node = FsNode::dir(&path, None, None, true);
+            node.is_dir = false;
+            return Some((
+                node,
+                Counters {
+                    scanned: 1,
+                    errors: 1,
+                    ..Counters::default()
+                },
+            ));
+        }
+    };
+    let size = metadata.len();
+    Some((
+        FsNode::file(path, &metadata),
+        Counters {
+            scanned: 1,
+            bytes: size,
+            errors: 0,
+        },
+    ))
 }
 
 #[cfg(test)]

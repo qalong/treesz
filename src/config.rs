@@ -1,0 +1,256 @@
+//! Lightweight settings persistence (plain `key=value` file, no extra deps).
+//!
+//! Stored under `%APPDATA%/treesz/config.ini` on Windows and
+//! `$HOME/.config/treesz/config.ini` elsewhere.
+
+use std::fs;
+use std::path::PathBuf;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ThemeChoice {
+    System,
+    Dark,
+    Light,
+}
+
+impl ThemeChoice {
+    pub fn from_str(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "dark" => Self::Dark,
+            "light" => Self::Light,
+            _ => Self::System,
+        }
+    }
+
+    /// Compact representation for the render-time global used by menus.
+    pub fn from_code(code: u8) -> Self {
+        match code {
+            1 => Self::Dark,
+            2 => Self::Light,
+            _ => Self::System,
+        }
+    }
+
+    pub fn to_code(self) -> u8 {
+        match self {
+            Self::System => 0,
+            Self::Dark => 1,
+            Self::Light => 2,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Dark => "dark",
+            Self::Light => "light",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "跟随系统",
+            Self::Dark => "深色",
+            Self::Light => "浅色",
+        }
+    }
+}
+
+/// Treemap color scheme. `Deep` is the default: larger items are drawn darker.
+/// `Cool` keeps the original cool palette where larger items are brighter.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TreemapPalette {
+    Deep,
+    Cool,
+}
+
+impl TreemapPalette {
+    pub fn from_str(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "cool" => Self::Cool,
+            _ => Self::Deep,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Deep => "deep",
+            Self::Cool => "cool",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Deep => "深色渐变（越大越深）",
+            Self::Cool => "冷色渐变（越大越亮）",
+        }
+    }
+
+    pub fn from_code(code: u8) -> Self {
+        if code == 1 { Self::Cool } else { Self::Deep }
+    }
+
+    pub fn to_code(self) -> u8 {
+        match self {
+            Self::Deep => 0,
+            Self::Cool => 1,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub theme: ThemeChoice,
+    pub palette: TreemapPalette,
+    pub show_list: bool,
+    pub show_chart: bool,
+    pub last_path: Option<PathBuf>,
+    /// User-resizable analysis table columns.
+    pub col_size: f32,
+    pub col_ratio: f32,
+    pub col_count: f32,
+    pub col_date: f32,
+    /// Last window placement; `window_maximized` records the zoom state.
+    pub window_x: f32,
+    pub window_y: f32,
+    pub window_w: f32,
+    pub window_h: f32,
+    pub window_maximized: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            theme: ThemeChoice::Dark,
+            palette: TreemapPalette::Deep,
+            show_list: true,
+            show_chart: true,
+            last_path: None,
+            col_size: 104.0,
+            col_ratio: 120.0,
+            col_count: 72.0,
+            col_date: 120.0,
+            window_x: 80.0,
+            window_y: 60.0,
+            window_w: 1440.0,
+            window_h: 900.0,
+            window_maximized: false,
+        }
+    }
+}
+
+fn parse_f32(value: &str, fallback: f32, min: f32, max: f32) -> f32 {
+    value
+        .trim()
+        .parse::<f32>()
+        .map(|v| v.clamp(min, max))
+        .unwrap_or(fallback)
+}
+
+impl Config {
+    pub fn path() -> PathBuf {
+        let base = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        base.join("treesz").join("config.ini")
+    }
+
+    pub fn load() -> Self {
+        let mut config = Self::default();
+        let Ok(text) = fs::read_to_string(Self::path()) else {
+            return config;
+        };
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let key = key.trim();
+            let value = value.trim();
+            match key {
+                "theme" => config.theme = ThemeChoice::from_str(value),
+                "palette" => config.palette = TreemapPalette::from_str(value),
+                "show_list" => config.show_list = value.eq_ignore_ascii_case("true"),
+                "show_chart" => config.show_chart = value.eq_ignore_ascii_case("true"),
+                "last_path" => {
+                    if !value.is_empty() {
+                        config.last_path = Some(PathBuf::from(value));
+                    }
+                }
+                "col_size" => config.col_size = parse_f32(value, 104.0, 60.0, 260.0),
+                "col_ratio" => config.col_ratio = parse_f32(value, 120.0, 70.0, 260.0),
+                "col_count" => config.col_count = parse_f32(value, 72.0, 50.0, 180.0),
+                "col_date" => config.col_date = parse_f32(value, 120.0, 70.0, 240.0),
+                "window_x" => config.window_x = parse_f32(value, 80.0, -3000.0, 3000.0),
+                "window_y" => config.window_y = parse_f32(value, 60.0, -3000.0, 3000.0),
+                "window_w" => config.window_w = parse_f32(value, 1440.0, 640.0, 5000.0),
+                "window_h" => config.window_h = parse_f32(value, 900.0, 480.0, 4000.0),
+                "window_maximized" => {
+                    config.window_maximized = value.eq_ignore_ascii_case("true")
+                }
+                _ => {}
+            }
+        }
+        // Both panels hidden would leave the app apparently empty; keep at
+        // least the list available so the UI can always be restored.
+        if !config.show_list && !config.show_chart {
+            config.show_list = true;
+        }
+        config
+    }
+
+    pub fn save(&self) {
+        let path = Self::path();
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let mut text = String::from("# TreeSZ settings\n");
+        text.push_str(&format!("theme={}\n", self.theme.as_str()));
+        text.push_str(&format!("palette={}\n", self.palette.as_str()));
+        text.push_str(&format!("show_list={}\n", self.show_list));
+        text.push_str(&format!("show_chart={}\n", self.show_chart));
+        if let Some(path) = &self.last_path {
+            text.push_str(&format!("last_path={}\n", path.display()));
+        }
+        text.push_str(&format!("col_size={:.0}\n", self.col_size));
+        text.push_str(&format!("col_ratio={:.0}\n", self.col_ratio));
+        text.push_str(&format!("col_count={:.0}\n", self.col_count));
+        text.push_str(&format!("col_date={:.0}\n", self.col_date));
+        text.push_str(&format!("window_x={:.0}\n", self.window_x));
+        text.push_str(&format!("window_y={:.0}\n", self.window_y));
+        text.push_str(&format!("window_w={:.0}\n", self.window_w));
+        text.push_str(&format!("window_h={:.0}\n", self.window_h));
+        text.push_str(&format!("window_maximized={}\n", self.window_maximized));
+        let _ = fs::write(path, text);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_theme_choice() {
+        assert_eq!(ThemeChoice::from_str("dark"), ThemeChoice::Dark);
+        assert_eq!(ThemeChoice::from_str("LIGHT"), ThemeChoice::Light);
+        assert_eq!(ThemeChoice::from_str("system"), ThemeChoice::System);
+        assert_eq!(ThemeChoice::from_str("unknown"), ThemeChoice::System);
+    }
+
+    #[test]
+    fn parses_palette() {
+        assert_eq!(TreemapPalette::from_str("cool"), TreemapPalette::Cool);
+        assert_eq!(TreemapPalette::from_str("DEEP"), TreemapPalette::Deep);
+        assert_eq!(TreemapPalette::from_str("?"), TreemapPalette::Deep);
+    }
+
+    #[test]
+    fn clamps_column_widths() {
+        assert_eq!(parse_f32("999", 104.0, 60.0, 260.0), 260.0);
+        assert_eq!(parse_f32("abc", 120.0, 70.0, 260.0), 120.0);
+    }
+}

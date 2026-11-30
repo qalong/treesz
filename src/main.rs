@@ -1,4 +1,9 @@
+// Windows GUI 程序：双击启动时不弹出黑色控制台窗口。
+// 需要看日志时用 `cargo run`（dev profile 仍会显示控制台）。
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod analysis;
+mod config;
 mod format;
 mod scanner;
 mod treemap;
@@ -7,28 +12,36 @@ use analysis::{
     AgeBucket, ExtensionStat, FileEntry, OldFilter, access_time_coverage, by_age, by_extension,
     csv_field, old_files, top_files,
 };
+use config::{Config, ThemeChoice, TreemapPalette};
 use format::{human_count, human_size, percent, short_date};
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::h_resizable;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem};
+use gpui_kit::component::resizable_panel;
 use gpui_kit::base::{Disableable, GlobalState, StyledExt};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{Icon, IconName, Sizable, Theme, ThemeMode};
 use gpui_kit::prelude::*;
-use gpui_kit::{InteractiveElement, StatefulInteractiveElement, *};
+use gpui_kit::{ClipboardItem, InteractiveElement, StatefulInteractiveElement, WeakEntity, *};
 #[cfg(windows)]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use scanner::{FsNode, ScanHandle};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 use treemap::{squarify, Tile, TreemapItem};
 
+/// Beyond this many rows the DOM cost of a file list dwarfs any data work.
+/// A note row is appended so the truncation is visible to the user.
+const MAX_TREE_ROWS: usize = 1500;
+
 const ROW_HEIGHT: f32 = 26.0;
 const INDENT: f32 = 14.0;
-const SIZE_W: f32 = 104.0;
-const PERCENT_W: f32 = 120.0;
-const COUNT_W: f32 = 72.0;
-const DATE_W: f32 = 88.0;
+/// Width of a thin drag strip drawn between table columns.
+const COL_GRIP: f32 = 6.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SortKey {
@@ -73,9 +86,54 @@ enum DistMode {
     Age,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ColumnId {
+    Size,
+    Ratio,
+    Count,
+    Date,
+}
+
+impl ColumnId {
+    fn bounds(self) -> std::ops::Range<f32> {
+        match self {
+            ColumnId::Size => 60.0..260.0,
+            ColumnId::Ratio => 70.0..260.0,
+            ColumnId::Count => 50.0..180.0,
+            ColumnId::Date => 70.0..240.0,
+        }
+    }
+}
+
+/// Value carried by a column-header drag gesture.
+struct ColumnDrag {
+    column: ColumnId,
+    start_width: f32,
+    grab_offset: std::cell::Cell<f32>,
+    /// Absolute window-space x of the grip when the drag began. Using the
+    /// live grip bounds would move the reference point as the column resizes.
+    start_left: std::cell::Cell<f32>,
+    weak: WeakEntity<TreeszApp>,
+}
+
+/// Invisible placeholder used as the drag image (GPUI requires a rendered view).
+struct ColumnDragGhost;
+
+impl Render for ColumnDragGhost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
 const TOP_N_STEPS: [usize; 4] = [20, 50, 100, 200];
 const MIN_SIZE_STEPS_MB: [u64; 5] = [10, 50, 100, 500, 1024];
 const IDLE_DAY_STEPS: [u64; 5] = [30, 90, 180, 365, 730];
+
+/// Read by the color helpers on every render; written only when the theme
+/// actually changes. Avoids threading ThemeMode through every style function.
+static DARK_MODE: AtomicBool = AtomicBool::new(true);
+static THEME_CHOICE: AtomicU8 = AtomicU8::new(1); // ThemeChoice::Dark
+static PALETTE: AtomicU8 = AtomicU8::new(0); // TreemapPalette::Deep
 
 #[derive(Clone)]
 struct Row {
@@ -90,6 +148,8 @@ struct Row {
     ratio: f64,
     tone: f32,
     failed: bool,
+    /// Informational row (e.g. "showing first N entries"), not a real file.
+    note: bool,
 }
 
 #[derive(Clone)]
@@ -101,6 +161,7 @@ struct TreemapNodeInfo {
     tone: f32,
 }
 
+#[derive(Clone)]
 enum AnalysisData {
     Tree(Vec<Row>),
     Files(Vec<FileEntry>),
@@ -108,15 +169,41 @@ enum AnalysisData {
     Ages(Vec<AgeBucket>),
 }
 
+#[derive(Clone)]
 struct ViewData {
     analysis: AnalysisData,
     tiles: Vec<(TreemapNodeInfo, Tile)>,
 }
 
+/// Inputs that affect the left-hand analysis table. Selection alone is not
+/// part of this key: row highlight is read directly from `selected` at render
+/// time, so clicking a file never rebuilds the table.
+#[derive(Clone, PartialEq)]
+struct AnalysisKey {
+    root_generation: u64,
+    panel_tab: PanelTab,
+    filter: String,
+    sort: SortKey,
+    sort_desc: bool,
+    top_n: usize,
+    min_size_step: usize,
+    idle_day_step: usize,
+    use_accessed: bool,
+    dist_mode: DistMode,
+    expansion: u64,
+}
+
+/// The treemap only depends on the scanned tree and the chosen parent.
+#[derive(Clone, PartialEq)]
+struct TilesKey {
+    root_generation: u64,
+    treemap_parent: Option<PathBuf>,
+}
+
 struct TreeszApp {
     path_input: Entity<InputState>,
     filter_input: Entity<InputState>,
-    root: Option<FsNode>,
+    root: Option<Arc<FsNode>>,
     root_path: Option<PathBuf>,
     expanded: HashSet<PathBuf>,
     selected: Option<PathBuf>,
@@ -132,6 +219,20 @@ struct TreeszApp {
     progress_bytes: u64,
     errors: u64,
     revision: u64,
+    /// Bumped whenever the root tree is replaced by a finished scan.
+    root_generation: u64,
+    /// Bumped whenever expanded / selection state changes the visible rows.
+    view_epoch: u64,
+    /// atime availability, computed once per scan instead of on every render.
+    atime_coverage: (u64, u64),
+    analysis_cache: Option<(AnalysisKey, AnalysisData)>,
+    tiles_cache: Option<(TilesKey, Vec<(TreemapNodeInfo, Tile)>)>,
+    /// Splitter state shared with gpui's ResizablePanelGroup.
+    resize_state: Entity<gpui_kit::component::ResizableState>,
+    show_list: bool,
+    show_chart: bool,
+    /// Path shown by the lightweight "properties" popup, if any.
+    properties_path: Option<PathBuf>,
     toast: Option<String>,
     scan_task: Option<Task<()>>,
     progress_task: Option<Task<()>>,
@@ -142,15 +243,35 @@ struct TreeszApp {
     idle_day_step: usize,
     use_accessed: bool,
     dist_mode: DistMode,
+    config: Config,
+    theme_choice: ThemeChoice,
+    palette: TreemapPalette,
+    system_mode: ThemeMode,
+    _appearance_subscription: Subscription,
+    _bounds_subscription: Subscription,
     _path_subscription: Subscription,
     _filter_subscription: Subscription,
 }
 
 impl TreeszApp {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let default_path = std::env::var("USERPROFILE")
-            .or_else(|_| std::env::var("HOME"))
-            .unwrap_or_else(|_| std::env::current_dir().unwrap_or_default().to_string_lossy().into_owned());
+    fn new(window: &mut Window, cx: &mut Context<Self>, config: Config) -> Self {
+        let resize_state = cx.new(|_| gpui_kit::component::ResizableState::default());
+        let default_path = config
+            .last_path
+            .as_ref()
+            .filter(|path| path.is_dir())
+            .map(|path| path.to_string_lossy().into_owned())
+            .or_else(|| {
+                std::env::var("USERPROFILE")
+                    .or_else(|_| std::env::var("HOME"))
+                    .ok()
+            })
+            .unwrap_or_else(|| {
+                std::env::current_dir()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            });
 
         let path_input = cx.new(|cx| InputState::new(window, cx).default_value(default_path));
         let filter_input = cx.new(|cx| {
@@ -170,7 +291,30 @@ impl TreeszApp {
             }
         });
 
-        Self {
+        let weak = cx.weak_entity();
+        let appearance_subscription = window.observe_window_appearance(move |window, cx| {
+            let mode = ThemeMode::from(window.appearance());
+            let _ = weak.update(cx, move |this, cx| this.on_system_appearance_changed(mode, cx));
+        });
+        let bounds_subscription = cx.observe_window_bounds(window, move |this, window, _cx| {
+            let bounds = window.window_bounds().get_bounds();
+            let origin = bounds.origin;
+            let size = bounds.size;
+            this.config.window_x = origin.x.into();
+            this.config.window_y = origin.y.into();
+            this.config.window_w = size.width.into();
+            this.config.window_h = size.height.into();
+            this.config.window_maximized = matches!(
+                window.window_bounds(),
+                WindowBounds::Maximized(_) | WindowBounds::Fullscreen(_)
+            );
+            this.config.save();
+        });
+
+        let theme_choice = config.theme;
+        let palette = config.palette;
+        let system_mode = ThemeMode::from(window.appearance());
+        let mut this = Self {
             path_input,
             filter_input,
             root: None,
@@ -189,6 +333,15 @@ impl TreeszApp {
             progress_bytes: 0,
             errors: 0,
             revision: 0,
+            root_generation: 0,
+            view_epoch: 0,
+            atime_coverage: (0, 0),
+            analysis_cache: None,
+            tiles_cache: None,
+            resize_state,
+            show_list: config.show_list,
+            show_chart: config.show_chart,
+            properties_path: None,
             toast: None,
             scan_task: None,
             progress_task: None,
@@ -199,9 +352,75 @@ impl TreeszApp {
             idle_day_step: 2,
             use_accessed: true,
             dist_mode: DistMode::Extension,
+            config,
+            theme_choice,
+            palette,
+            system_mode,
+            _appearance_subscription: appearance_subscription,
+            _bounds_subscription: bounds_subscription,
             _path_subscription: path_subscription,
             _filter_subscription: filter_subscription,
+        };
+        this.apply_theme(cx);
+        PALETTE.store(palette.to_code(), Ordering::Relaxed);
+        this
+    }
+
+    fn on_system_appearance_changed(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
+        self.system_mode = mode;
+        if self.theme_choice == ThemeChoice::System {
+            self.apply_theme(cx);
         }
+    }
+
+    fn apply_theme(&mut self, cx: &mut Context<Self>) {
+        let mode = match self.theme_choice {
+            ThemeChoice::System => self.system_mode,
+            ThemeChoice::Dark => ThemeMode::Dark,
+            ThemeChoice::Light => ThemeMode::Light,
+        };
+        DARK_MODE.store(mode.is_dark(), Ordering::Relaxed);
+        THEME_CHOICE.store(self.theme_choice.to_code(), Ordering::Relaxed);
+        Theme::change(mode, None, cx);
+    }
+
+    fn set_theme(&mut self, choice: ThemeChoice, cx: &mut Context<Self>) {
+        self.theme_choice = choice;
+        self.config.theme = choice;
+        self.config.save();
+        self.apply_theme(cx);
+        cx.notify();
+    }
+
+    fn set_palette(&mut self, palette: TreemapPalette, cx: &mut Context<Self>) {
+        self.palette = palette;
+        self.config.palette = palette;
+        self.config.save();
+        PALETTE.store(palette.to_code(), Ordering::Relaxed);
+        cx.notify();
+    }
+
+    /// Live column resize. Values persist on every rounded-pixel change so a
+    /// drag never needs a separate "commit" gesture.
+    fn set_column_width(&mut self, column: ColumnId, width: f32) {
+        let width = width.round();
+        let previous = match column {
+            ColumnId::Size => &mut self.config.col_size,
+            ColumnId::Ratio => &mut self.config.col_ratio,
+            ColumnId::Count => &mut self.config.col_count,
+            ColumnId::Date => &mut self.config.col_date,
+        };
+        if (*previous - width).abs() < 0.5 {
+            return;
+        }
+        *previous = width;
+        self.config.save();
+    }
+
+    fn save_settings(&mut self) {
+        self.config.show_list = self.show_list;
+        self.config.show_chart = self.show_chart;
+        self.config.save();
     }
 
     /// Start a fresh scan of `text`.
@@ -213,9 +432,15 @@ impl TreeszApp {
             return;
         }
 
+        self.config.last_path = Some(path.clone());
+        self.config.save();
+
         self.cancel_scan(cx);
         self.revision = self.revision.wrapping_add(1);
         let revision = self.revision;
+        self.analysis_cache = None;
+        self.tiles_cache = None;
+        self.atime_coverage = (0, 0);
         self.root = None;
         self.expanded.clear();
         self.selected = None;
@@ -237,15 +462,26 @@ impl TreeszApp {
         let scan_path = path.clone();
         let task_handle = handle.clone();
         self.scan_task = Some(cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(async move { scanner::scan(&scan_path, &task_handle) })
+            // Both the tree walk and the atime coverage scan are done off the
+            // UI thread. Doing coverage in the completion callback used to
+            // freeze the window for hundreds of milliseconds on big trees.
+            let (result, coverage) = cx
+                .background_spawn(async move {
+                    let tree = scanner::scan(&scan_path, &task_handle);
+                    let coverage = access_time_coverage(&tree);
+                    (tree, coverage)
+                })
                 .await;
 
             let _ = this.update(cx, |view, cx| {
                 if view.revision != revision {
                     return;
                 }
-                view.root = Some(result);
+                view.root_generation = view.root_generation.wrapping_add(1);
+                view.atime_coverage = coverage;
+                view.analysis_cache = None;
+                view.tiles_cache = None;
+                view.root = Some(Arc::new(result));
                 view.root_path = Some(path);
                 view.scanning = false;
                 view.scan_elapsed = view
@@ -292,6 +528,11 @@ impl TreeszApp {
         cx.notify();
     }
 
+    /// Mark expanded/selection state as changed so the cached view is rebuilt.
+    fn touch_view(&mut self) {
+        self.view_epoch = self.view_epoch.wrapping_add(1);
+    }
+
     fn cancel_scan(&mut self, cx: &mut Context<Self>) {
         if let Some(handle) = &self.scan_handle {
             handle.cancel();
@@ -325,7 +566,17 @@ impl TreeszApp {
             cx.notify();
             return;
         }
-        let content = self.build_csv();
+        // Clone only the Arc: CSV generation (which may walk millions of
+        // nodes) runs on a background executor, never on the UI thread.
+        let root = self.root.clone();
+        let panel_tab = self.panel_tab;
+        let top_n = self.top_n;
+        let old_filter = OldFilter {
+            min_size: MIN_SIZE_STEPS_MB[self.min_size_step] * 1024 * 1024,
+            idle_days: IDLE_DAY_STEPS[self.idle_day_step],
+            use_accessed: self.use_accessed,
+        };
+        let dist_mode = self.dist_mode;
         self._dialog_task = Some(cx.spawn_in(window, async move |this, cx| {
             let picked = rfd::AsyncFileDialog::new()
                 .set_file_name("treesz-report.csv")
@@ -333,10 +584,23 @@ impl TreeszApp {
                 .save_file()
                 .await;
             if let Some(handle) = picked {
-                let result = std::fs::write(handle.path(), content.as_bytes());
+                let target = handle.path().to_path_buf();
+                let write_target = target.clone();
+                let result = cx
+                    .background_spawn(async move {
+                        let content = build_csv(
+                            root.as_deref(),
+                            panel_tab,
+                            top_n,
+                            &old_filter,
+                            dist_mode,
+                        );
+                        std::fs::write(&write_target, content.as_bytes())
+                    })
+                    .await;
                 let _ = this.update_in(cx, |view, _window, cx| {
                     view.toast = match result {
-                        Ok(()) => Some(format!("已导出 {}", handle.path().display())),
+                        Ok(()) => Some(format!("已导出 {}", target.display())),
                         Err(error) => Some(format!("导出失败：{}", error)),
                     };
                     cx.notify();
@@ -345,100 +609,12 @@ impl TreeszApp {
         }));
     }
 
-    fn build_csv(&self) -> String {
-        let mut out = String::from("\u{feff}");
-        let root = self.root.as_ref();
-        let total = root.map(|node| node.size).unwrap_or(0);
-        match self.panel_tab {
-            PanelTab::Tree | PanelTab::TopFiles | PanelTab::OldFiles => {
-                out.push_str("名称,路径,类型,大小(字节),大小,占比(%),修改日期,访问日期\n");
-                let entries: Vec<FileEntry> = match self.panel_tab {
-                    PanelTab::TopFiles => root
-                        .map(|node| top_files(node, self.top_n, total))
-                        .unwrap_or_default(),
-                    PanelTab::OldFiles => {
-                        let filter = OldFilter {
-                            min_size: MIN_SIZE_STEPS_MB[self.min_size_step] * 1024 * 1024,
-                            idle_days: IDLE_DAY_STEPS[self.idle_day_step],
-                            use_accessed: self.use_accessed,
-                        };
-                        root.map(|node| {
-                            old_files(node, &filter, total, std::time::SystemTime::now())
-                        })
-                        .unwrap_or_default()
-                    }
-                    _ => Vec::new(),
-                };
-                if self.panel_tab == PanelTab::Tree {
-                    if let Some(root) = root {
-                        let mut rows: Vec<&FsNode> = Vec::new();
-                        collect_all(root, &mut rows);
-                        for node in rows {
-                            out.push_str(&csv_line(
-                                &node.name,
-                                &node.path.to_string_lossy(),
-                                if node.is_dir { "目录" } else { "文件" },
-                                node.size,
-                                percent(node.size, total),
-                                node.modified,
-                                node.accessed,
-                            ));
-                        }
-                    }
-                } else {
-                    for entry in entries {
-                        out.push_str(&csv_line(
-                            &entry.name,
-                            &entry.path.to_string_lossy(),
-                            "文件",
-                            entry.size,
-                            entry.ratio,
-                            entry.modified,
-                            entry.accessed,
-                        ));
-                    }
-                }
-            }
-            PanelTab::Distribution => match self.dist_mode {
-                DistMode::Extension => {
-                    out.push_str("类型,文件数,占用(字节),占用,占比(%),平均大小(字节)\n");
-                    if let Some(root) = root {
-                        for stat in by_extension(root, total) {
-                            out.push_str(&format!(
-                                "{},{},{},{},{:.2},{}\n",
-                                csv_field(&stat.ext),
-                                stat.files,
-                                stat.bytes,
-                                csv_field(&human_size(stat.bytes)),
-                                stat.ratio,
-                                stat.avg
-                            ));
-                        }
-                    }
-                }
-                DistMode::Age => {
-                    out.push_str("时间段,文件数,占用(字节),占用,占比(%)\n");
-                    if let Some(root) = root {
-                        for bucket in by_age(root, total, std::time::SystemTime::now()) {
-                            out.push_str(&format!(
-                                "{},{},{},{},{:.2}\n",
-                                csv_field(bucket.label),
-                                bucket.files,
-                                bucket.bytes,
-                                csv_field(&human_size(bucket.bytes)),
-                                bucket.ratio
-                            ));
-                        }
-                    }
-                }
-            },
-        }
-        out
-    }
-
     fn select(&mut self, path: PathBuf, is_dir: bool, cx: &mut Context<Self>) {
         self.selected = Some(path.clone());
         if is_dir {
+            // Only expansion changes the table contents. Selecting a file just
+            // repaints a row and must not rebuild a million-node analysis.
+            self.touch_view();
             if self.expanded.contains(&path) {
                 self.expanded.remove(&path);
             } else {
@@ -451,43 +627,81 @@ impl TreeszApp {
 
     fn treemap_up(&mut self, cx: &mut Context<Self>) {
         let current = self.treemap_parent.clone().or_else(|| self.root_path.clone());
-        if let Some(root) = &self.root {
-            if let Some(current) = current {
-                if let Some(parent) = find_parent(root, &current) {
-                    self.treemap_parent = if parent == root.path {
-                        None
-                    } else {
-                        Some(parent)
-                    };
-                } else {
-                    self.treemap_parent = None;
-                }
-            }
+        if let Some(root) = &self.root
+            && let Some(current) = current
+        {
+            self.treemap_parent = find_parent(root, &current)
+                .filter(|parent| parent != &root.path);
         }
         cx.notify();
     }
 
-    fn build_view_data(&self) -> ViewData {
+    /// Return the current view, rebuilding each half only when its own input
+    /// changed. Clicking a file, for example, rebuilds nothing at all.
+    fn build_view_data(&mut self) -> ViewData {
+        let analysis_key = AnalysisKey {
+            root_generation: self.root_generation,
+            panel_tab: self.panel_tab,
+            filter: self.filter.clone(),
+            sort: self.sort,
+            sort_desc: self.sort_desc,
+            top_n: self.top_n,
+            min_size_step: self.min_size_step,
+            idle_day_step: self.idle_day_step,
+            use_accessed: self.use_accessed,
+            dist_mode: self.dist_mode,
+            expansion: self.view_epoch,
+        };
+        let analysis = match &self.analysis_cache {
+            Some((key, cached)) if *key == analysis_key => cached.clone(),
+            _ => {
+                let computed = self.compute_analysis();
+                self.analysis_cache = Some((analysis_key, computed.clone()));
+                computed
+            }
+        };
+
+        let tiles_key = TilesKey {
+            root_generation: self.root_generation,
+            treemap_parent: self.treemap_parent.clone(),
+        };
+        let tiles = match &self.tiles_cache {
+            Some((key, cached)) if *key == tiles_key => cached.clone(),
+            _ => {
+                let computed = self.compute_tiles();
+                self.tiles_cache = Some((tiles_key, computed.clone()));
+                computed
+            }
+        };
+
+        ViewData { analysis, tiles }
+    }
+
+    fn compute_analysis(&self) -> AnalysisData {
         let Some(root) = &self.root else {
-            return ViewData {
-                analysis: AnalysisData::Tree(Vec::new()),
-                tiles: Vec::new(),
-            };
+            return AnalysisData::Tree(Vec::new());
         };
         let total = root.size;
 
-        let analysis = match self.panel_tab {
+        match self.panel_tab {
             PanelTab::Tree => {
                 let mut rows = Vec::new();
                 if self.filter.trim().is_empty() {
                     self.append_rows(root, 0, total, &mut rows);
+                    if rows.len() >= MAX_TREE_ROWS {
+                        rows.push(Self::note_row(MAX_TREE_ROWS));
+                    }
                 } else {
                     let needle = self.filter.trim().to_lowercase();
                     let mut matches: Vec<&FsNode> = Vec::new();
                     collect_matches(root, &needle, &mut matches);
                     sort_nodes(&mut matches, self.sort, self.sort_desc);
-                    for node in matches.into_iter().take(800) {
+                    let truncated = matches.len() > MAX_TREE_ROWS;
+                    for node in matches.into_iter().take(MAX_TREE_ROWS) {
                         rows.push(Self::make_row(node, 0, total));
+                    }
+                    if truncated {
+                        rows.push(Self::note_row(MAX_TREE_ROWS));
                     }
                 }
                 AnalysisData::Tree(rows)
@@ -509,8 +723,14 @@ impl TreeszApp {
                     std::time::SystemTime::now(),
                 )),
             },
-        };
+        }
+    }
 
+    fn compute_tiles(&self) -> Vec<(TreemapNodeInfo, Tile)> {
+        let Some(root) = &self.root else {
+            return Vec::new();
+        };
+        // Hierarchical lookup: O(depth × siblings), not a full-tree DFS.
         let parent = self
             .treemap_parent
             .as_deref()
@@ -522,7 +742,7 @@ impl TreeszApp {
             .iter()
             .filter(|node| node.size > 0)
             .collect();
-        children.sort_by(|a, b| b.size.cmp(&a.size));
+        children.sort_by_key(|node| std::cmp::Reverse(node.size));
         children.truncate(48);
 
         let items: Vec<TreemapItem> = children
@@ -545,16 +765,16 @@ impl TreeszApp {
             })
             .collect();
 
-        ViewData {
-            analysis,
-            tiles: tiles
-                .into_iter()
-                .filter_map(|tile| map.get(tile.key).cloned().map(|info| (info, tile)))
-                .collect(),
-        }
+        tiles
+            .into_iter()
+            .filter_map(|tile| map.get(tile.key).cloned().map(|info| (info, tile)))
+            .collect()
     }
 
     fn append_rows(&self, node: &FsNode, depth: usize, total: u64, out: &mut Vec<Row>) {
+        if out.len() >= MAX_TREE_ROWS {
+            return;
+        }
         out.push(Self::make_row(node, depth, total));
         if !node.is_dir || !self.expanded.contains(&node.path) {
             return;
@@ -579,15 +799,61 @@ impl TreeszApp {
             ratio: percent(node.size, total),
             tone: size_tone(node.size, total.max(1)),
             failed: node.failed,
+            note: false,
         }
     }
+
+    fn note_row(shown: usize) -> Row {
+        Row {
+            path: PathBuf::new(),
+            name: format!("… 仅显示前 {} 项，使用过滤或收起目录缩小范围", shown),
+            size: 0,
+            files: 0,
+            modified: None,
+            is_dir: false,
+            depth: 0,
+            expandable: false,
+            ratio: 0.0,
+            tone: 0.0,
+            failed: false,
+            note: true,
+        }
+    }
+}
+
+/// Case-insensitive byte comparison without allocating two lowercase Strings
+/// for every comparison (the old version did that O(n log n) times).
+fn cmp_name(a: &str, b: &str) -> std::cmp::Ordering {
+    let a = a.as_bytes();
+    let b = b.as_bytes();
+    for i in 0..a.len().min(b.len()) {
+        let left = a[i].to_ascii_lowercase();
+        let right = b[i].to_ascii_lowercase();
+        if left != right {
+            return left.cmp(&right);
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+fn contains_name(name: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let name = name.as_bytes();
+    let needle = needle.as_bytes();
+    if needle.len() > name.len() {
+        return false;
+    }
+    name.windows(needle.len())
+        .any(|window| window.iter().zip(needle).all(|(a, b)| a.to_ascii_lowercase() == *b))
 }
 
 fn sort_nodes(nodes: &mut Vec<&FsNode>, key: SortKey, desc: bool) {
     nodes.sort_by(|a, b| {
         let order = match key {
             SortKey::Size => a.size.cmp(&b.size),
-            SortKey::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+            SortKey::Name => cmp_name(&a.name, &b.name),
             SortKey::Files => a.files.cmp(&b.files),
             SortKey::Date => a.modified.cmp(&b.modified),
         };
@@ -600,7 +866,7 @@ fn sort_nodes(nodes: &mut Vec<&FsNode>, key: SortKey, desc: bool) {
 }
 
 fn collect_matches<'a>(node: &'a FsNode, needle: &str, out: &mut Vec<&'a FsNode>) {
-    if node.name.to_lowercase().contains(needle) {
+    if contains_name(&node.name, needle) {
         out.push(node);
     }
     for child in &node.children {
@@ -637,28 +903,163 @@ fn csv_line(
     )
 }
 
+/// Pure CSV generation, safe to call from a background executor.
+fn build_csv(
+    root: Option<&FsNode>,
+    tab: PanelTab,
+    top_n: usize,
+    old_filter: &OldFilter,
+    dist_mode: DistMode,
+) -> String {
+    let mut out = String::from("\u{feff}");
+    let total = root.map(|node| node.size).unwrap_or(0);
+    match tab {
+        PanelTab::Tree | PanelTab::TopFiles | PanelTab::OldFiles => {
+            out.push_str("名称,路径,类型,大小(字节),大小,占比(%),修改日期,访问日期\n");
+            let entries: Vec<FileEntry> = match tab {
+                PanelTab::TopFiles => root
+                    .map(|node| top_files(node, top_n, total))
+                    .unwrap_or_default(),
+                PanelTab::OldFiles => root
+                    .map(|node| old_files(node, old_filter, total, std::time::SystemTime::now()))
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            if tab == PanelTab::Tree {
+                if let Some(root) = root {
+                    let mut rows: Vec<&FsNode> = Vec::new();
+                    collect_all(root, &mut rows);
+                    for node in rows {
+                        out.push_str(&csv_line(
+                            &node.name,
+                            &node.path.to_string_lossy(),
+                            if node.is_dir { "目录" } else { "文件" },
+                            node.size,
+                            percent(node.size, total),
+                            node.modified,
+                            node.accessed,
+                        ));
+                    }
+                }
+            } else {
+                for entry in entries {
+                    out.push_str(&csv_line(
+                        &entry.name,
+                        &entry.path.to_string_lossy(),
+                        "文件",
+                        entry.size,
+                        entry.ratio,
+                        entry.modified,
+                        entry.accessed,
+                    ));
+                }
+            }
+        }
+        PanelTab::Distribution => match dist_mode {
+            DistMode::Extension => {
+                out.push_str("类型,文件数,占用(字节),占用,占比(%),平均大小(字节)\n");
+                if let Some(root) = root {
+                    for stat in by_extension(root, total) {
+                        out.push_str(&format!(
+                            "{},{},{},{},{:.2},{}\n",
+                            csv_field(&stat.ext),
+                            stat.files,
+                            stat.bytes,
+                            csv_field(&human_size(stat.bytes)),
+                            stat.ratio,
+                            stat.avg
+                        ));
+                    }
+                }
+            }
+            DistMode::Age => {
+                out.push_str("时间段,文件数,占用(字节),占用,占比(%)\n");
+                if let Some(root) = root {
+                    for bucket in by_age(root, total, std::time::SystemTime::now()) {
+                        out.push_str(&format!(
+                            "{},{},{},{},{:.2}\n",
+                            csv_field(bucket.label),
+                            bucket.files,
+                            bucket.bytes,
+                            csv_field(&human_size(bucket.bytes)),
+                            bucket.ratio
+                        ));
+                    }
+                }
+            }
+        },
+    }
+    out
+}
+
+/// Build the shared right-click menu for a file or directory.
+fn build_file_context_menu(
+    menu: PopupMenu,
+    weak: WeakEntity<TreeszApp>,
+    path: PathBuf,
+    is_dir: bool,
+) -> PopupMenu {
+    let open_path = path.clone();
+    let locate_path = path.clone();
+    let copy_path = path.to_string_lossy().into_owned();
+    let props_path = path.clone();
+    let props_weak = weak.clone();
+    menu.item(
+        PopupMenuItem::new(if is_dir { "打开文件夹" } else { "打开文件" })
+            .icon(IconName::FolderOpen)
+            .on_click(move |_, _, cx| cx.open_with_system(&open_path)),
+    )
+    .item(
+        PopupMenuItem::new("打开文件位置")
+            .icon(IconName::Folder)
+            .on_click(move |_, _, cx| cx.reveal_path(&locate_path)),
+    )
+    .separator()
+    .item(
+        PopupMenuItem::new("复制路径")
+            .icon(IconName::Copy)
+            .on_click(move |_, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(copy_path.clone()));
+            }),
+    )
+    .item(
+        PopupMenuItem::new("属性")
+            .icon(IconName::Info)
+            .on_click(move |_, _, cx| {
+                let _ = props_weak.update(cx, |this, cx| {
+                    this.properties_path = Some(props_path.clone());
+                    cx.notify();
+                });
+            }),
+    )
+}
+
+/// Locate a node by walking path components instead of depth-first searching
+/// the entire tree. With millions of files this is the difference between
+/// scanning every node and scanning only the siblings of each component.
 fn find_node<'a>(node: &'a FsNode, path: &Path) -> Option<&'a FsNode> {
     if node.path == path {
         return Some(node);
     }
-    for child in &node.children {
-        if let Some(found) = find_node(child, path) {
-            return Some(found);
-        }
+    let relative = path.strip_prefix(&node.path).ok()?;
+    let mut current = node;
+    for component in relative.components() {
+        let name = component.as_os_str();
+        current = current
+            .children
+            .iter()
+            .find(|child| child.path.file_name() == Some(name))?;
     }
-    None
+    Some(current)
 }
 
 fn find_parent(node: &FsNode, target: &Path) -> Option<PathBuf> {
-    for child in &node.children {
-        if child.path == target {
-            return Some(node.path.clone());
-        }
-        if let Some(found) = find_parent(child, target) {
-            return Some(found);
-        }
+    find_node(node, target)?;
+    let parent = target.parent()?;
+    if parent == node.path {
+        return None;
     }
-    None
+    find_node(node, parent).map(|parent| parent.path.clone())
 }
 
 impl Render for TreeszApp {
@@ -667,6 +1068,77 @@ impl Render for TreeszApp {
         let analysis = view.analysis;
         let tiles = view.tiles;
         let is_empty = self.root.is_none() && !self.scanning;
+
+        // A hidden side must not leave a fixed-width empty slot, and hiding
+        // both panels must still offer an obvious way back.
+        let workspace = if self.show_list && self.show_chart {
+            h_resizable("workspace")
+                .with_state(&self.resize_state)
+                .child(
+                    resizable_panel()
+                        .size(px(900.))
+                        .size_range(px(260.)..px(2400.))
+                        .visible(true)
+                        .child(self.render_left_panel(analysis, cx)),
+                )
+                .child(
+                    resizable_panel()
+                        .size(px(400.))
+                        .size_range(px(240.)..px(1200.))
+                        .visible(true)
+                        .child(self.render_chart_panel(&tiles, cx, true)),
+                )
+                .into_any_element()
+        } else if self.show_list {
+            div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .child(self.render_left_panel(analysis, cx))
+                .into_any_element()
+        } else if self.show_chart {
+            div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .child(self.render_chart_panel(&tiles, cx, false))
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .text_color(ink_soft())
+                .child(Icon::new(IconName::PanelLeft).text_color(ink_faint()))
+                .child(div().child("列表和图表都已隐藏"))
+                .child(
+                    Button::new("restore-list")
+                        .ghost()
+                        .icon(IconName::PanelLeft)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_list = true;
+                            this.save_settings();
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("restore-chart")
+                        .ghost()
+                        .icon(IconName::PanelRight)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_chart = true;
+                            this.save_settings();
+                            cx.notify();
+                        })),
+                )
+                .into_any_element()
+        };
 
         div()
             .relative()
@@ -680,65 +1152,8 @@ impl Render for TreeszApp {
             .child(self.render_title_bar(cx))
             // ---------- compact info bar ----------
             .child(self.render_infobar())
-            // ---------- workspace ----------
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .child(self.render_left_panel(analysis, cx))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .w(px(400.))
-                            .flex_shrink_0()
-                            .border_l_1()
-                            .border_color(line())
-                            .bg(panel_bg())
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .h(px(28.))
-                                    .px_3()
-                                    .flex_shrink_0()
-                                    .border_b_1()
-                                    .border_color(line())
-                                    .child(Icon::new(IconName::ChartPie).xsmall().text_color(accent()))
-                                    .child("空间分布")
-                                    .child(div().flex_1())
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(ink_faint())
-                                            .child("越亮占用越大"),
-                                    )
-                                    .child(
-                                        Button::new("up")
-                                            .ghost()
-                                            .icon(IconName::ArrowLeft)
-                                            .on_click(cx.listener(|this, _, _, cx| this.treemap_up(cx))),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .relative()
-                                    .flex_1()
-                                    .min_h_0()
-                                    .p_2()
-                                    .overflow_hidden()
-                                    .children(
-                                        tiles
-                                            .iter()
-                                            .map(|(info, tile)| self.render_tile(info, *tile, cx))
-                                            .collect::<Vec<_>>(),
-                                    ),
-                            )
-                            .child(self.render_legend(&tiles)),
-                    ),
-            )
+            // ---------- workspace (resizable splitter between list and chart) ----------
+            .child(workspace)
             // ---------- status bar ----------
             .child(
                 div()
@@ -790,18 +1205,217 @@ impl Render for TreeszApp {
                         ),
                 )
             })
+            .when_some(self.properties_path.clone(), |this, path| {
+                this.child(self.render_properties(&path, cx))
+            })
     }
 }
 
 impl TreeszApp {
+    fn render_chart_panel(
+        &self,
+        tiles: &[(TreemapNodeInfo, Tile)],
+        cx: &mut Context<Self>,
+        show_border: bool,
+    ) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .when(show_border, |this| this.border_l_1().border_color(line()))
+            .bg(panel_bg())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .h(px(28.))
+                    .px_3()
+                    .flex_shrink_0()
+                    .border_b_1()
+                    .border_color(line())
+                    .child(Icon::new(IconName::ChartPie).xsmall().text_color(accent()))
+                    .child("空间分布")
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(ink_faint())
+                            .child(if self.palette == TreemapPalette::Deep {
+                                "越深占用越大"
+                            } else {
+                                "越亮占用越大"
+                            }),
+                    )
+                    .child(
+                        Button::new("up")
+                            .ghost()
+                            .icon(IconName::ArrowLeft)
+                            .on_click(cx.listener(|this, _, _, cx| this.treemap_up(cx))),
+                    ),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .p_2()
+                    .overflow_hidden()
+                    .children(
+                        tiles
+                            .iter()
+                            .map(|(info, tile)| self.render_tile(info, *tile, cx))
+                            .collect::<Vec<_>>(),
+                    ),
+            )
+            .child(self.render_legend(tiles))
+    }
+
+    /// A lightweight properties card shown when the context-menu "属性" item is used.
+    fn render_properties(&self, path: &Path, cx: &mut Context<Self>) -> impl IntoElement {
+        let node = self.root.as_ref().and_then(|root| find_node(root, path));
+        let name = node
+            .map(|n| n.name.clone())
+            .unwrap_or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+        let kind = if node.map(|n| n.is_dir).unwrap_or_else(|| path.is_dir()) {
+            "文件夹"
+        } else {
+            "文件"
+        };
+        let size = node.map(|n| n.size).unwrap_or(0);
+        let files = node.map(|n| n.files).unwrap_or(0);
+        let dirs = node.map(|n| n.dirs).unwrap_or(0);
+        let modified = node.and_then(|n| n.modified).or_else(|| std::fs::metadata(path).and_then(|m| m.modified()).ok());
+        let accessed = node.and_then(|n| n.accessed).or_else(|| std::fs::symlink_metadata(path).and_then(|m| m.accessed()).ok());
+
+        let row = |label: &'static str, value: String| {
+            div()
+                .flex()
+                .gap_3()
+                .py_1()
+                .child(div().w(px(72.)).flex_shrink_0().text_color(ink_faint()).child(label))
+                .child(div().min_w_0().truncate().text_color(ink()).child(value))
+        };
+
+        div()
+            .absolute()
+            .inset_0()
+            .id("props-backdrop")
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(if is_dark_theme() {
+                hsl(220.0, 0.08, 0.05, 0.65)
+            } else {
+                hsl(220.0, 0.12, 0.82, 0.45)
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.properties_path = None;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .id("props-card")
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                    .child(
+                div()
+                    .w(px(460.))
+                    .max_h(px(520.))
+                    .overflow_y_scrollbar()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(line())
+                    .bg(panel_bg())
+                    .p_4()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .pb_3()
+                            .border_b_1()
+                            .border_color(line())
+                            .child(Icon::new(IconName::Info).text_color(accent()))
+                            .child(div().font_medium().text_color(ink()).child("属性"))
+                            .child(div().flex_1())
+                            .child(div().text_color(ink_faint()).child("点击空白处关闭")),
+                    )
+                    .child(row("名称", name))
+                    .child(row("类型", kind.to_string()))
+                    .child(row("大小", human_size(size)))
+                    .when(node.map(|n| n.is_dir).unwrap_or(false), |this| {
+                        this.child(row("包含", format!("{} 个文件 · {} 个文件夹", human_count(files), human_count(dirs))))
+                    })
+                    .child(row("完整路径", path.to_string_lossy().into_owned()))
+                    .child(row("修改时间", short_date(modified)))
+                    .child(row("访问时间", short_date(accessed)))
+                    .child(
+                        div()
+                            .pt_3()
+                            .flex()
+                            .justify_end()
+                            .child(
+                                Button::new("props-copy")
+                                    .ghost()
+                                    .icon(IconName::Copy)
+                                    .on_click(cx.listener({
+                                        let path = path.to_path_buf();
+                                        move |_, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                path.to_string_lossy().into_owned(),
+                                            ));
+                                        }
+                                    })),
+                            ),
+                    ),
+                ),
+            )
+    }
+
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let control = |id: &'static str, icon: IconName, area: WindowControlArea, hover_hue: f32| {
+        // Theme-aware hover/active colors. GPUI's `active()` is the pressed
+        // state, so the three window buttons now behave like every other
+        // control in both dark and light themes.
+        let control_colors = |hue: f32, danger: bool| {
+            if danger {
+                if is_dark_theme() {
+                    (
+                        hsl(hue, 0.60, 0.36, 1.0),
+                        hsl(hue, 0.66, 0.44, 1.0),
+                        hsl(0.0, 0.0, 1.0, 0.96),
+                    )
+                } else {
+                    (
+                        hsl(hue, 0.72, 0.90, 1.0),
+                        hsl(hue, 0.76, 0.82, 1.0),
+                        hsl(hue, 0.80, 0.32, 1.0),
+                    )
+                }
+            } else if is_dark_theme() {
+                (
+                    hsl(hue, 0.22, 0.24, 1.0),
+                    hsl(hue, 0.26, 0.32, 1.0),
+                    hsl(0.0, 0.0, 1.0, 0.94),
+                )
+            } else {
+                (
+                    hsl(hue, 0.16, 0.89, 1.0),
+                    hsl(hue, 0.22, 0.80, 1.0),
+                    ink(),
+                )
+            }
+        };
+
+        let control = |id: &'static str, icon: IconName, area: WindowControlArea, hue: f32| {
             let action = match area {
                 WindowControlArea::Min => 0u8,
                 WindowControlArea::Max => 1,
                 WindowControlArea::Close => 2,
                 _ => 3,
             };
+            let danger = matches!(area, WindowControlArea::Close);
+            let (hover_bg, active_bg, hover_fg) = control_colors(hue, danger);
             div()
                 .id(id)
                 .w(px(36.))
@@ -810,17 +1424,24 @@ impl TreeszApp {
                 .items_center()
                 .justify_center()
                 .window_control_area(area)
-                .hover(move |style| style.bg(hsl(hover_hue, 0.22, 0.24, 1.0)))
+                .text_color(ink_soft())
+                .hover(move |style| style.bg(hover_bg).text_color(hover_fg))
+                .active(move |style| style.bg(active_bg).text_color(hover_fg))
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    // Keep the titlebar drag handler from starting on a button.
+                    window.prevent_default();
+                    cx.stop_propagation();
+                })
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
                     match action {
                         0 => window.minimize_window(),
-                        1 => window.zoom_window(),
+                        1 => toggle_window_zoom(window),
                         2 => window.remove_window(),
                         _ => {}
                     }
                 })
-                .child(Icon::new(icon).xsmall().text_color(ink_soft()))
+                .child(Icon::new(icon).xsmall())
         };
 
         div()
@@ -836,7 +1457,7 @@ impl TreeszApp {
             .bg(panel_bg())
             .on_mouse_down(
                 MouseButton::Left,
-                |_, window, cx| {
+                cx.listener(|this, _, window, cx| {
                     // 输入框、按钮等控件已经消费了这次按下，不要把它变成窗口拖拽。
                     if window.default_prevented() {
                         return;
@@ -844,10 +1465,22 @@ impl TreeszApp {
                     // 标题栏上的文字不应启动文本选择（否则会吞掉拖拽后的鼠标释放）。
                     GlobalState::suppress_text_selection(cx);
                     #[cfg(windows)]
-                    start_titlebar_drag(window);
+                    {
+                        // 最大化状态下拖动会先还原窗口；把结果同步回应用，
+                        // 否则标题栏的最大化/还原图标会停在旧状态，退出时还会把
+                        // “最大化”写回配置，下次启动又变成最大化。
+                        if start_titlebar_drag(window) {
+                            this.config.window_maximized = false;
+                            this.config.save();
+                            cx.notify();
+                        }
+                    }
                     #[cfg(not(windows))]
-                    window.start_window_move();
-                },
+                    {
+                        let _ = this;
+                        window.start_window_move();
+                    }
+                }),
             )
             .child(
                 div()
@@ -915,6 +1548,64 @@ impl TreeszApp {
                     .icon(IconName::FileText)
                     .on_click(cx.listener(|this, _, window, cx| this.export_csv(window, cx))),
             )
+            .child({
+                let weak = cx.weak_entity();
+                Button::new("theme")
+                    .ghost()
+                    .icon(match self.theme_choice {
+                        ThemeChoice::System => IconName::Palette,
+                        ThemeChoice::Dark => IconName::Moon,
+                        ThemeChoice::Light => IconName::Sun,
+                    })
+                    .tooltip(format!("主题：{}", self.theme_choice.label()))
+                    .dropdown_menu(move |menu, _, _| {
+                        let current = ThemeChoice::from_code(THEME_CHOICE.load(Ordering::Relaxed));
+                        let mut menu = menu;
+                        for (choice, label, icon) in [
+                            (ThemeChoice::System, "跟随系统", IconName::Palette),
+                            (ThemeChoice::Dark, "深色", IconName::Moon),
+                            (ThemeChoice::Light, "浅色", IconName::Sun),
+                        ] {
+                            let weak = weak.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(label)
+                                    .icon(icon)
+                                    .checked(current == choice)
+                                    .on_click(move |_, _, cx| {
+                                        let _ = weak.update(cx, |this, cx| {
+                                            this.set_theme(choice, cx)
+                                        });
+                                    }),
+                            );
+                        }
+                        menu
+                    })
+            })
+            .child({
+                let weak = cx.weak_entity();
+                Button::new("palette")
+                    .ghost()
+                    .icon(IconName::ChartPie)
+                    .tooltip(format!("图形配色：{}", self.palette.label()))
+                    .dropdown_menu(move |menu, _, _| {
+                        let current = TreemapPalette::from_code(PALETTE.load(Ordering::Relaxed));
+                        let mut menu = menu;
+                        for choice in [TreemapPalette::Deep, TreemapPalette::Cool] {
+                            let weak = weak.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(choice.label())
+                                    .icon(IconName::ChartPie)
+                                    .checked(current == choice)
+                                    .on_click(move |_, _, cx| {
+                                        let _ = weak.update(cx, |this, cx| {
+                                            this.set_palette(choice, cx)
+                                        });
+                                    }),
+                            );
+                        }
+                        menu
+                    })
+            })
             .child(div().flex_1().window_control_area(WindowControlArea::Drag))
             .child(
                 div().w(px(160.)).child(
@@ -923,15 +1614,41 @@ impl TreeszApp {
                         .cleanable(true),
                 ),
             )
-            .child(control("win-min", IconName::WindowMinimize, WindowControlArea::Min, 220.0))
             .child(
-                control(
-                    "win-max",
-                    IconName::WindowMaximize,
-                    WindowControlArea::Max,
-                    248.0,
-                ),
+                Button::new("toggle-list")
+                    .ghost()
+                    .icon(IconName::PanelLeft)
+                    .when(self.show_list, |b| b.primary())
+                    .tooltip("显示/隐藏列表")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_list = !this.show_list;
+                        this.save_settings();
+                        cx.notify();
+                    })),
             )
+            .child(
+                Button::new("toggle-chart")
+                    .ghost()
+                    .icon(IconName::PanelRight)
+                    .when(self.show_chart, |b| b.primary())
+                    .tooltip("显示/隐藏图表")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_chart = !this.show_chart;
+                        this.save_settings();
+                        cx.notify();
+                    })),
+            )
+            .child(control("win-min", IconName::WindowMinimize, WindowControlArea::Min, 220.0))
+            .child(control(
+                "win-max",
+                if self.config.window_maximized {
+                    IconName::WindowRestore
+                } else {
+                    IconName::WindowMaximize
+                },
+                WindowControlArea::Max,
+                248.0,
+            ))
             .child(control("win-close", IconName::WindowClose, WindowControlArea::Close, 0.0))
     }
 
@@ -1041,7 +1758,7 @@ impl TreeszApp {
             .bg(panel_bg())
             .child(self.render_tab_strip(cx))
             .child(self.render_analysis_controls(cx))
-            .child(self.render_analysis_header())
+            .child(self.render_analysis_header(cx))
             .child(
                 div()
                     .flex_1()
@@ -1083,6 +1800,7 @@ impl TreeszApp {
                     .border_b_2()
                     .border_color(if active { accent() } else { hsl(0.0, 0.0, 1.0, 0.0) })
                     .bg(if active { panel_bg() } else { shell_bg() })
+                    .hover(|style| style.bg(panel_alt()).text_color(ink()))
                     .text_color(if active { accent() } else { ink_faint() })
                     .child(Icon::new(tab.icon()).xsmall())
                     .child(tab.label())
@@ -1180,11 +1898,7 @@ impl TreeszApp {
                         .child("点击切换 20 / 50 / 100 / 200"),
                 ),
             PanelTab::OldFiles => {
-                let (with_atime, total) = self
-                    .root
-                    .as_ref()
-                    .map(access_time_coverage)
-                    .unwrap_or((0, 0));
+                let (with_atime, total) = self.atime_coverage;
                 let hint = if total > 0 && with_atime * 2 < total {
                     "访问时间可能不可靠 (建议切到修改时间)"
                 } else {
@@ -1229,7 +1943,63 @@ impl TreeszApp {
         }
     }
 
-    fn render_analysis_header(&self) -> impl IntoElement {
+    fn col_width(&self, column: ColumnId) -> f32 {
+        match column {
+            ColumnId::Size => self.config.col_size,
+            ColumnId::Ratio => self.config.col_ratio,
+            ColumnId::Count => self.config.col_count,
+            ColumnId::Date => self.config.col_date,
+        }
+    }
+
+    /// Draggable strip at the right edge of a column header.
+    fn col_grip(&self, column: ColumnId, cx: &mut Context<Self>) -> AnyElement {
+        let start_width = self.col_width(column);
+        let weak = cx.weak_entity();
+        div()
+            .id(("column-grip", column as usize))
+            .w(px(COL_GRIP))
+            .h_full()
+            .flex_shrink_0()
+            .cursor_col_resize()
+            .hover(|style| style.bg(accent()))
+            .on_drag(
+                ColumnDrag {
+                    column,
+                    start_width,
+                    grab_offset: std::cell::Cell::new(0.0),
+                    start_left: std::cell::Cell::new(0.0),
+                    weak,
+                },
+                |drag, offset, window, cx| {
+                    let cursor_x: f32 = window.mouse_position().x.into();
+                    let offset_x: f32 = offset.x.into();
+                    drag.grab_offset.set(offset_x);
+                    drag.start_left.set(cursor_x - offset_x);
+                    cx.new(|_| ColumnDragGhost)
+                },
+            )
+            .on_drag_move(move |event: &DragMoveEvent<ColumnDrag>, _, cx| {
+                let drag = event.drag(cx);
+                // All grips share one drag type; only the owning grip reacts.
+                if drag.column != column {
+                    return;
+                }
+                let range = drag.column.bounds();
+                let cursor_x: f32 = event.event.position.x.into();
+                let delta = cursor_x - drag.start_left.get() - drag.grab_offset.get();
+                let width = (drag.start_width + delta).clamp(range.start, range.end);
+                let weak = drag.weak.clone();
+                let column = drag.column;
+                let _ = weak.update(cx, move |this, cx| {
+                    this.set_column_width(column, width);
+                    cx.notify();
+                });
+            })
+            .into_any_element()
+    }
+
+    fn render_analysis_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let col = |label: &'static str, width: f32, right: bool| {
             div()
                 .w(px(width))
@@ -1238,6 +2008,7 @@ impl TreeszApp {
                 .when(!right, |this| this.px_3())
                 .child(label)
         };
+        let grip_space = || div().w(px(COL_GRIP)).flex_shrink_0();
         let header = div()
             .flex()
             .items_center()
@@ -1249,20 +2020,33 @@ impl TreeszApp {
             .text_color(ink_faint());
 
         match self.panel_tab {
-            PanelTab::Tree => self.render_column_header().into_any_element(),
+            PanelTab::Tree => header
+                .child(div().flex_1().min_w_0().pl_3().child("名称"))
+                .child(col("大小", self.col_width(ColumnId::Size), true))
+                .child(self.col_grip(ColumnId::Size, cx))
+                .child(col("占比", self.col_width(ColumnId::Ratio), false))
+                .child(self.col_grip(ColumnId::Ratio, cx))
+                .child(col("文件", self.col_width(ColumnId::Count), true))
+                .child(self.col_grip(ColumnId::Count, cx))
+                .child(col("修改日期", self.col_width(ColumnId::Date), true))
+                .child(self.col_grip(ColumnId::Date, cx))
+                .into_any_element(),
             PanelTab::TopFiles | PanelTab::OldFiles => header
                 .child(div().flex_1().min_w_0().pl_3().child("文件"))
-                .child(col("大小", SIZE_W, true))
-                .child(col("占比", PERCENT_W, false))
+                .child(col("大小", self.col_width(ColumnId::Size), true))
+                .child(self.col_grip(ColumnId::Size, cx))
+                .child(col("占比", self.col_width(ColumnId::Ratio), false))
+                .child(self.col_grip(ColumnId::Ratio, cx))
                 .child(col(
                     if self.panel_tab == PanelTab::TopFiles {
                         "修改日期"
                     } else {
                         "闲置 / 日期"
                     },
-                    150.0,
+                    self.col_width(ColumnId::Date),
                     true,
                 ))
+                .child(self.col_grip(ColumnId::Date, cx))
                 .into_any_element(),
             PanelTab::Distribution => header
                 .child(div().flex_1().min_w_0().pl_3().child(
@@ -1272,9 +2056,12 @@ impl TreeszApp {
                         "时间段"
                     },
                 ))
-                .child(col("文件数", COUNT_W, true))
-                .child(col("占用", SIZE_W, true))
-                .child(col("占比", PERCENT_W, false))
+                .child(col("文件数", self.col_width(ColumnId::Count), true))
+                .child(self.col_grip(ColumnId::Count, cx))
+                .child(col("占用", self.col_width(ColumnId::Size), true))
+                .child(self.col_grip(ColumnId::Size, cx))
+                .child(col("占比", self.col_width(ColumnId::Ratio), false))
+                .child(grip_space())
                 .into_any_element(),
         }
     }
@@ -1282,26 +2069,16 @@ impl TreeszApp {
     fn render_file_row(&self, entry: &FileEntry, index: usize, cx: &mut Context<Self>) -> AnyElement {
         let path = entry.path.clone();
         let tint = tone_color(entry.tone, 0.62);
-        let idle = self
-            .root
-            .as_ref()
-            .and_then(|root| find_node(root, &entry.path))
-            .and_then(|node| {
-                let stamp = if self.use_accessed {
-                    node.accessed.or(node.modified)
-                } else {
-                    node.modified
-                };
-                stamp.and_then(|time| std::time::SystemTime::now().duration_since(time).ok())
-            })
-            .map(|duration| format!("{} 天", duration.as_secs() / 86_400))
-            .unwrap_or_else(|| "—".to_string());
+        // `idle_days` is computed by `old_files()` alongside the filter, so
+        // rendering a row never walks the tree again.
         let trailing = if self.panel_tab == PanelTab::OldFiles {
-            format!("{} · {}", idle, short_date(entry.modified))
+            format!("{} 天 · {}", entry.idle_days, short_date(entry.modified))
         } else {
             short_date(entry.modified)
         };
 
+        let weak = cx.weak_entity();
+        let menu_path = entry.path.clone();
         div()
             .id(("analysis-file-row", index))
             .h(px(ROW_HEIGHT))
@@ -1313,6 +2090,9 @@ impl TreeszApp {
                 this.selected = Some(path.clone());
                 cx.notify();
             }))
+            .context_menu(move |menu, _, _| {
+                build_file_context_menu(menu, weak.clone(), menu_path.clone(), false)
+            })
             .child(
                 div()
                     .w(px(16.))
@@ -1331,16 +2111,17 @@ impl TreeszApp {
             )
             .child(
                 div()
-                    .w(px(SIZE_W))
+                    .w(px(self.config.col_size))
                     .flex_shrink_0()
                     .pr_3()
                     .text_right()
                     .font_medium()
                     .child(human_size(entry.size)),
             )
+            .child(div().w(px(COL_GRIP)).flex_shrink_0())
             .child(
                 div()
-                    .w(px(PERCENT_W))
+                    .w(px(self.config.col_ratio))
                     .flex_shrink_0()
                     .px_3()
                     .flex()
@@ -1368,15 +2149,17 @@ impl TreeszApp {
                             .child(format!("{:.1}%", entry.ratio)),
                     ),
             )
+            .child(div().w(px(COL_GRIP)).flex_shrink_0())
             .child(
                 div()
-                    .w(px(150.))
+                    .w(px(self.config.col_date))
                     .flex_shrink_0()
                     .pr_3()
                     .text_right()
                     .text_color(ink_faint())
                     .child(trailing),
             )
+            .child(div().w(px(COL_GRIP)).flex_shrink_0())
             .into_any_element()
     }
 
@@ -1413,25 +2196,27 @@ impl TreeszApp {
             )
             .child(
                 div()
-                    .w(px(COUNT_W))
+                    .w(px(self.config.col_count))
                     .flex_shrink_0()
                     .pr_3()
                     .text_right()
                     .text_color(ink_soft())
                     .child(human_count(stat.files)),
             )
+            .child(div().w(px(COL_GRIP)).flex_shrink_0())
             .child(
                 div()
-                    .w(px(SIZE_W))
+                    .w(px(self.config.col_size))
                     .flex_shrink_0()
                     .pr_3()
                     .text_right()
                     .font_medium()
                     .child(human_size(stat.bytes)),
             )
+            .child(div().w(px(COL_GRIP)).flex_shrink_0())
             .child(
                 div()
-                    .w(px(PERCENT_W))
+                    .w(px(self.config.col_ratio))
                     .flex_shrink_0()
                     .px_3()
                     .flex()
@@ -1459,6 +2244,7 @@ impl TreeszApp {
                             .child(format!("{:.1}%", stat.ratio)),
                     ),
             )
+            .child(div().w(px(COL_GRIP)).flex_shrink_0())
             .into_any_element()
     }
 
@@ -1489,25 +2275,27 @@ impl TreeszApp {
             )
             .child(
                 div()
-                    .w(px(COUNT_W))
+                    .w(px(self.config.col_count))
                     .flex_shrink_0()
                     .pr_3()
                     .text_right()
                     .text_color(ink_soft())
                     .child(human_count(bucket.files)),
             )
+            .child(div().w(px(COL_GRIP)).flex_shrink_0())
             .child(
                 div()
-                    .w(px(SIZE_W))
+                    .w(px(self.config.col_size))
                     .flex_shrink_0()
                     .pr_3()
                     .text_right()
                     .font_medium()
                     .child(human_size(bucket.bytes)),
             )
+            .child(div().w(px(COL_GRIP)).flex_shrink_0())
             .child(
                 div()
-                    .w(px(PERCENT_W))
+                    .w(px(self.config.col_ratio))
                     .flex_shrink_0()
                     .px_3()
                     .flex()
@@ -1535,6 +2323,7 @@ impl TreeszApp {
                             .child(format!("{:.1}%", bucket.ratio)),
                     ),
             )
+            .child(div().w(px(COL_GRIP)).flex_shrink_0())
             .into_any_element()
     }
 
@@ -1566,24 +2355,18 @@ impl TreeszApp {
             .into_any_element()
     }
 
-    fn render_column_header(&self) -> impl IntoElement {
-        div()
-            .flex()
-            .items_center()
-            .h(px(24.))
-            .flex_shrink_0()
-            .border_b_1()
-            .border_color(line())
-            .bg(shell_bg())
-            .text_color(ink_faint())
-            .child(div().flex_1().min_w_0().pl_3().child("名称"))
-            .child(div().w(px(SIZE_W)).pr_3().text_right().child("大小"))
-            .child(div().w(px(PERCENT_W)).px_3().child("占比"))
-            .child(div().w(px(COUNT_W)).pr_3().text_right().child("文件"))
-            .child(div().w(px(DATE_W)).pr_3().text_right().child("修改日期"))
-    }
-
     fn render_row(&self, row: &Row, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        if row.note {
+            return div()
+                .id(("treesz-note", index))
+                .h(px(ROW_HEIGHT))
+                .flex()
+                .items_center()
+                .px_3()
+                .text_color(ink_faint())
+                .child(row.name.clone())
+                .into_any_element();
+        }
         let selected = self
             .selected
             .as_deref()
@@ -1603,6 +2386,8 @@ impl TreeszApp {
         let path = row.path.clone();
         let is_dir = row.is_dir;
         let expanded = self.expanded.contains(&row.path);
+        let weak = cx.weak_entity();
+        let menu_path = row.path.clone();
 
         div()
             .id(("treesz-row", index))
@@ -1618,6 +2403,9 @@ impl TreeszApp {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.select(path.clone(), is_dir, cx);
             }))
+            .context_menu(move |menu, _, _| {
+                build_file_context_menu(menu, weak.clone(), menu_path.clone(), is_dir)
+            })
             .child(
                 div()
                     .w(px(2.))
@@ -1652,21 +2440,22 @@ impl TreeszApp {
                     .min_w_0()
                     .px_2()
                     .truncate()
-                    .text_color(if selected { ink() } else { ink() })
+                    .text_color(ink())
                     .child(row.name.clone()),
             )
             .child(
                 div()
-                    .w(px(SIZE_W))
+                    .w(px(self.config.col_size))
                     .flex_shrink_0()
                     .pr_3()
                     .text_right()
                     .font_medium()
                     .child(human_size(row.size)),
             )
+            .child(div().w(px(COL_GRIP)).flex_shrink_0())
             .child(
                 div()
-                    .w(px(PERCENT_W))
+                    .w(px(self.config.col_ratio))
                     .flex_shrink_0()
                     .px_3()
                     .flex()
@@ -1694,9 +2483,10 @@ impl TreeszApp {
                             .child(format!("{:.1}%", row.ratio)),
                     ),
             )
+            .child(div().w(px(COL_GRIP)).flex_shrink_0())
             .child(
                 div()
-                    .w(px(COUNT_W))
+                    .w(px(self.config.col_count))
                     .flex_shrink_0()
                     .pr_3()
                     .text_right()
@@ -1707,15 +2497,17 @@ impl TreeszApp {
                         "—".to_string()
                     }),
             )
+            .child(div().w(px(COL_GRIP)).flex_shrink_0())
             .child(
                 div()
-                    .w(px(DATE_W))
+                    .w(px(self.config.col_date))
                     .flex_shrink_0()
                     .pr_3()
                     .text_right()
                     .text_color(ink_faint())
                     .child(short_date(row.modified)),
             )
+            .child(div().w(px(COL_GRIP)).flex_shrink_0())
             .into_any_element()
     }
 
@@ -1725,11 +2517,27 @@ impl TreeszApp {
         tile: Tile,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let tint = tone_color(info.tone, 0.30 + 0.18 * info.tone);
-        let border_tint = tone_color(info.tone, 0.46 + 0.16 * info.tone);
-        let hover_tint = tone_color(info.tone, 0.40 + 0.18 * info.tone);
+        let t = info.tone.clamp(0.0, 1.0);
+        let base_light = 0.30 + 0.18 * t;
+        let tint = tone_color(info.tone, base_light);
+        let effective_light = tone_lightness(info.tone, base_light);
+        let (hover_tint, border_tint) = if deep_palette() {
+            let hue = 250.0 - 75.0 * t;
+            let sat = 0.52 + 0.28 * t;
+            (
+                hsl(hue, sat, (effective_light + 0.09).min(1.0), 1.0),
+                hsl(hue, sat, (effective_light - 0.07).max(0.0), 1.0),
+            )
+        } else {
+            (
+                tone_color(info.tone, 0.40 + 0.18 * t),
+                tone_color(info.tone, 0.46 + 0.16 * t),
+            )
+        };
         let path = info.path.clone();
         let is_dir = info.is_dir;
+        let weak = cx.weak_entity();
+        let menu_path = info.path.clone();
         let label = if tile.w > 0.12 && tile.h > 0.11 {
             info.name.clone()
         } else {
@@ -1755,11 +2563,15 @@ impl TreeszApp {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.selected = Some(path.clone());
                 if is_dir {
+                    this.touch_view();
                     this.treemap_parent = Some(path.clone());
                     this.expanded.insert(path.clone());
                 }
                 cx.notify();
             }))
+            .context_menu(move |menu, _, _| {
+                build_file_context_menu(menu, weak.clone(), menu_path.clone(), is_dir)
+            })
             .child(
                 div()
                     .flex()
@@ -1767,7 +2579,7 @@ impl TreeszApp {
                     .size_full()
                     .p_2()
                     .gap_1()
-                    .text_color(hsl(0.0, 0.0, 1.0, 0.95))
+                    .text_color(tile_text_color(effective_light))
                     .child(div().truncate().text_xs().font_medium().child(label))
                     .child(div().truncate().text_xs().child(detail)),
             )
@@ -1855,46 +2667,118 @@ fn size_tone(size: u64, total: u64) -> f32 {
     (1.0 + ratio.log10() / 5.0).clamp(0.0, 1.0) as f32
 }
 
-/// 冷色科技色阶：蓝紫(255°) → 蓝(210°) → 青(180°) → 青绿(165°)，无红橙色。
+fn deep_palette() -> bool {
+    PALETTE.load(Ordering::Relaxed) == TreemapPalette::Deep.to_code()
+}
+
+/// Effective lightness for the current palette. `requested` is the original
+/// Cool-palette value; Deep overrides it so that larger items are darker.
+fn tone_lightness(tone: f32, requested: f32) -> f32 {
+    let t = tone.clamp(0.0, 1.0);
+    if deep_palette() {
+        (0.74 - 0.42 * t).clamp(0.28, 0.78)
+    } else {
+        requested
+    }
+}
+
+/// Color scale for files/directories. Cool keeps the original blue→cyan
+/// palette (brighter = larger); Deep keeps the same hue family but makes
+/// larger items progressively darker.
 fn tone_color(tone: f32, lightness: f32) -> Hsla {
     let t = tone.clamp(0.0, 1.0);
-    hsl(255.0 - 90.0 * t, 0.48 + 0.30 * t, lightness, 1.0)
+    if deep_palette() {
+        hsl(250.0 - 75.0 * t, 0.52 + 0.28 * t, tone_lightness(t, lightness), 1.0)
+    } else {
+        hsl(255.0 - 90.0 * t, 0.48 + 0.30 * t, lightness, 1.0)
+    }
+}
+
+/// Text drawn on a treemap tile must contrast with the tile's own lightness.
+fn tile_text_color(background_lightness: f32) -> Hsla {
+    let threshold = if is_dark_theme() { 0.58 } else { 0.68 };
+    if background_lightness < threshold {
+        hsl(0.0, 0.0, 1.0, 0.96)
+    } else {
+        hsl(220.0, 0.24, 0.12, 0.96)
+    }
+}
+
+#[inline]
+fn is_dark_theme() -> bool {
+    DARK_MODE.load(Ordering::Relaxed)
 }
 
 fn accent() -> Hsla {
-    hsl(248.0, 0.80, 0.72, 1.0)
+    if is_dark_theme() {
+        hsl(248.0, 0.80, 0.72, 1.0)
+    } else {
+        hsl(248.0, 0.70, 0.48, 1.0)
+    }
 }
 
 fn accent_dim() -> Hsla {
-    hsl(248.0, 0.42, 0.26, 1.0)
+    if is_dark_theme() {
+        hsl(248.0, 0.42, 0.26, 1.0)
+    } else {
+        hsl(248.0, 0.30, 0.90, 1.0)
+    }
 }
 
 fn shell_bg() -> Hsla {
-    hsl(220.0, 0.08, 0.09, 1.0)
+    if is_dark_theme() {
+        hsl(220.0, 0.08, 0.09, 1.0)
+    } else {
+        hsl(220.0, 0.14, 0.96, 1.0)
+    }
 }
 
 fn panel_bg() -> Hsla {
-    hsl(220.0, 0.07, 0.12, 1.0)
+    if is_dark_theme() {
+        hsl(220.0, 0.07, 0.12, 1.0)
+    } else {
+        hsl(220.0, 0.12, 0.99, 1.0)
+    }
 }
 
 fn panel_alt() -> Hsla {
-    hsl(220.0, 0.07, 0.16, 1.0)
+    if is_dark_theme() {
+        hsl(220.0, 0.07, 0.16, 1.0)
+    } else {
+        hsl(220.0, 0.12, 0.93, 1.0)
+    }
 }
 
 fn line() -> Hsla {
-    hsl(220.0, 0.06, 0.22, 1.0)
+    if is_dark_theme() {
+        hsl(220.0, 0.06, 0.22, 1.0)
+    } else {
+        hsl(220.0, 0.12, 0.84, 1.0)
+    }
 }
 
 fn ink() -> Hsla {
-    hsl(220.0, 0.10, 0.90, 1.0)
+    if is_dark_theme() {
+        hsl(220.0, 0.10, 0.90, 1.0)
+    } else {
+        hsl(220.0, 0.16, 0.14, 1.0)
+    }
 }
 
 fn ink_soft() -> Hsla {
-    hsl(220.0, 0.06, 0.62, 1.0)
+    if is_dark_theme() {
+        hsl(220.0, 0.06, 0.62, 1.0)
+    } else {
+        hsl(220.0, 0.10, 0.36, 1.0)
+    }
 }
 
 fn ink_faint() -> Hsla {
-    hsl(220.0, 0.05, 0.44, 1.0)
+    if is_dark_theme() {
+        hsl(220.0, 0.05, 0.44, 1.0)
+    } else {
+        hsl(220.0, 0.08, 0.52, 1.0)
+    }
 }
 
 // gpui-fast 0.1.19 里 WindowControlArea::Drag 的 hitbox 没有进入快速合成路径的
@@ -1902,24 +2786,29 @@ fn ink_faint() -> Hsla {
 // 改为在鼠标按下后启动后台线程轮询鼠标并直接 SetWindowPos 移动窗口，
 // 不依赖 DefWindowProc / 模态循环，也不受 GPUI 消息循环影响。
 #[cfg(windows)]
-fn start_titlebar_drag(window: &mut Window) {
+mod win32 {
+    #[derive(Clone, Copy)]
     #[repr(C)]
-    struct Point {
-        x: i32,
-        y: i32,
+    pub struct Point {
+        pub x: i32,
+        pub y: i32,
     }
+    #[derive(Clone, Copy)]
     #[repr(C)]
-    struct Rect {
-        left: i32,
-        top: i32,
-        right: i32,
-        bottom: i32,
+    pub struct Rect {
+        pub left: i32,
+        pub top: i32,
+        pub right: i32,
+        pub bottom: i32,
     }
     unsafe extern "system" {
-        fn GetCursorPos(point: *mut Point) -> i32;
-        fn GetWindowRect(hwnd: *mut std::ffi::c_void, rect: *mut Rect) -> i32;
-        fn GetAsyncKeyState(key: i32) -> i16;
-        fn SetWindowPos(
+        pub fn GetCursorPos(point: *mut Point) -> i32;
+        pub fn GetWindowRect(hwnd: *mut std::ffi::c_void, rect: *mut Rect) -> i32;
+        pub fn GetAsyncKeyState(key: i32) -> i16;
+        pub fn IsZoomed(hwnd: *mut std::ffi::c_void) -> i32;
+        pub fn ShowWindow(hwnd: *mut std::ffi::c_void, cmd: i32) -> i32;
+        pub fn ShowWindowAsync(hwnd: *mut std::ffi::c_void, cmd: i32) -> i32;
+        pub fn SetWindowPos(
             hwnd: *mut std::ffi::c_void,
             after: *mut std::ffi::c_void,
             x: i32,
@@ -1928,26 +2817,71 @@ fn start_titlebar_drag(window: &mut Window) {
             cy: i32,
             flags: u32,
         ) -> i32;
-        fn Sleep(ms: u32);
+        pub fn Sleep(ms: u32);
     }
-    const VK_LBUTTON: i32 = 0x01;
-    const SWP_NOSIZE: u32 = 0x0001;
-    const SWP_NOZORDER: u32 = 0x0004;
-    const SWP_NOACTIVATE: u32 = 0x0010;
+    pub const VK_LBUTTON: i32 = 0x01;
+    pub const SW_RESTORE: i32 = 9;
+    pub const SW_MAXIMIZE: i32 = 3;
+    pub const SWP_NOSIZE: u32 = 0x0001;
+    pub const SWP_NOZORDER: u32 = 0x0004;
+    pub const SWP_NOACTIVATE: u32 = 0x0010;
+}
 
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
-        return;
-    };
+#[cfg(windows)]
+static DRAGGING: AtomicBool = AtomicBool::new(false);
+
+#[cfg(windows)]
+fn window_hwnd(window: &mut Window) -> Option<*mut std::ffi::c_void> {
+    let handle = HasWindowHandle::window_handle(window).ok()?;
     let RawWindowHandle::Win32(win) = handle.as_raw() else {
-        return;
+        return None;
     };
-    // HWND 转成 isize 跨线程传递（原始指针不实现 Send）。
-    let hwnd = win.hwnd.get() as isize;
+    Some(win.hwnd.get() as *mut std::ffi::c_void)
+}
+
+/// `zoom_window()` in GPUI only issues SW_MAXIMIZE, so it can never restore a
+/// maximized window. Toggle explicitly via Win32, matching native behavior.
+#[cfg(windows)]
+fn toggle_window_zoom(window: &mut Window) {
+    if let Some(hwnd) = window_hwnd(window) {
+        unsafe {
+            let restore = win32::IsZoomed(hwnd) != 0;
+            win32::ShowWindowAsync(hwnd, if restore { win32::SW_RESTORE } else { win32::SW_MAXIMIZE });
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn toggle_window_zoom(window: &mut Window) {
+    window.zoom_window();
+}
+
+/// Begin a Win32 titlebar drag. Returns true when the window had to be restored
+/// from the maximized state, so the caller can persist the new state.
+///
+/// GPUI only issues SW_MAXIMIZE in `zoom_window()`, so the drag loop manages the
+/// restore itself and keeps the window under the cursor.
+#[cfg(windows)]
+fn start_titlebar_drag(window: &mut Window) -> bool {
+    use win32::*;
+
+    // Ignore repeated mouse-downs while a drag thread is already polling.
+    if DRAGGING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return false;
+    }
+    let Some(hwnd) = window_hwnd(window) else {
+        DRAGGING.store(false, Ordering::Release);
+        return false;
+    };
 
     unsafe {
         let mut cursor = Point { x: 0, y: 0 };
         if GetCursorPos(&mut cursor) == 0 {
-            return;
+            DRAGGING.store(false, Ordering::Release);
+            return false;
         }
         let mut rect = Rect {
             left: 0,
@@ -1955,14 +2889,43 @@ fn start_titlebar_drag(window: &mut Window) {
             right: 0,
             bottom: 0,
         };
-        if GetWindowRect(hwnd as *mut std::ffi::c_void, &mut rect) == 0 {
-            return;
+        if GetWindowRect(hwnd, &mut rect) == 0 {
+            DRAGGING.store(false, Ordering::Release);
+            return false;
+        }
+        let old_rect = rect;
+        // A maximized window must be restored before SetWindowPos; otherwise
+        // Windows keeps the maximized style and zoom/maximize stops working.
+        let was_maximized = IsZoomed(hwnd) != 0;
+        if was_maximized {
+            ShowWindow(hwnd, SW_RESTORE);
+            if GetWindowRect(hwnd, &mut rect) == 0 {
+                DRAGGING.store(false, Ordering::Release);
+                return false;
+            }
         }
         let start_cursor = (cursor.x, cursor.y);
-        let start_window = (rect.left, rect.top);
+        let mut start_window = (rect.left, rect.top);
+        if was_maximized {
+            // Keep the cursor at the same relative point inside the restored
+            // window instead of letting the window jump to the screen corner.
+            let rel_x = (cursor.x - old_rect.left).clamp(0, rect.right - rect.left);
+            let rel_y = (cursor.y - old_rect.top).clamp(0, rect.bottom - rect.top);
+            start_window = (cursor.x - rel_x, cursor.y - rel_y);
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                start_window.0,
+                start_window.1,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
 
+        let hwnd_value = hwnd as isize;
         std::thread::spawn(move || {
-            let hwnd_ptr = hwnd as *mut std::ffi::c_void;
+            let hwnd = hwnd_value as *mut std::ffi::c_void;
             loop {
                 Sleep(8);
                 // 最高位为 1 表示按键当前被按下。
@@ -1979,7 +2942,7 @@ fn start_titlebar_drag(window: &mut Window) {
                     continue;
                 }
                 SetWindowPos(
-                    hwnd_ptr,
+                    hwnd,
                     std::ptr::null_mut(),
                     start_window.0 + dx,
                     start_window.1 + dy,
@@ -1988,7 +2951,10 @@ fn start_titlebar_drag(window: &mut Window) {
                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
+            DRAGGING.store(false, Ordering::Release);
         });
+
+        was_maximized
     }
 }
 
@@ -1997,14 +2963,18 @@ fn main() {
         .with_assets(assets::Assets)
         .run(|cx| {
             init(cx);
-            Theme::update(cx, |theme| {
-                theme.mode = ThemeMode::Dark;
-            });
+            let config = Config::load();
+            let saved_bounds = Bounds {
+                origin: point(px(config.window_x), px(config.window_y)),
+                size: size(px(config.window_w), px(config.window_h)),
+            };
+            let window_bounds = if config.window_maximized {
+                WindowBounds::Maximized(saved_bounds)
+            } else {
+                WindowBounds::Windowed(saved_bounds)
+            };
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds {
-                    origin: point(px(80.0), px(60.0)),
-                    size: size(px(1440.0), px(900.0)),
-                })),
+                window_bounds: Some(window_bounds),
                 titlebar: Some(TitlebarOptions {
                     title: None,
                     appears_transparent: true,
@@ -2014,7 +2984,7 @@ fn main() {
             };
             open_window(options, cx, |window, cx| {
                 window.set_window_title("TreeSZ · 目录空间分析");
-                cx.new(|cx| TreeszApp::new(window, cx))
+                cx.new(|cx| TreeszApp::new(window, cx, config))
             })
             .expect("Failed to open window");
         });

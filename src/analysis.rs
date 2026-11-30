@@ -5,7 +5,8 @@
 
 use crate::format::percent;
 use crate::scanner::FsNode;
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
@@ -19,10 +20,13 @@ pub struct FileEntry {
     pub accessed: Option<SystemTime>,
     pub ratio: f64,
     pub tone: f32,
+    /// Whole days since the effective timestamp used by the old-files filter.
+    /// Zero for entries that did not come from `old_files()`.
+    pub idle_days: u64,
 }
 
 impl FileEntry {
-    fn new(node: &FsNode, total: u64) -> Self {
+    fn new(node: &FsNode, total: u64, idle_days: u64) -> Self {
         Self {
             name: node.name.clone(),
             path: node.path.clone(),
@@ -31,6 +35,7 @@ impl FileEntry {
             accessed: node.accessed,
             ratio: percent(node.size, total),
             tone: tone_for(node.size, total),
+            idle_days,
         }
     }
 }
@@ -99,14 +104,67 @@ fn all_files(root: &FsNode) -> Vec<&FsNode> {
     files
 }
 
+/// A bounded candidate for the Top-N heap. `Ord` is inverted so the largest
+/// element is the *worst* candidate (smallest file, then lexically last path).
+struct TopCandidate<'a> {
+    node: &'a FsNode,
+}
+
+impl PartialEq for TopCandidate<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for TopCandidate<'_> {}
+
+impl Ord for TopCandidate<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .node
+            .size
+            .cmp(&self.node.size)
+            .then_with(|| self.node.path.cmp(&other.node.path))
+    }
+}
+
+impl PartialOrd for TopCandidate<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 /// Largest files, descending by size.
+///
+/// Uses a bounded max-heap of size N instead of sorting every file in the
+/// tree: O(files × log N) with no huge temporary vector of references.
 pub fn top_files(root: &FsNode, n: usize, total: u64) -> Vec<FileEntry> {
-    let mut files = all_files(root);
+    let limit = n.min(MAX_ROWS);
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut heap: BinaryHeap<TopCandidate<'_>> = BinaryHeap::with_capacity(limit);
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if !node.is_dir {
+            let candidate = TopCandidate { node };
+            if heap.len() < limit {
+                heap.push(candidate);
+            } else if let Some(worst) = heap.peek()
+                && candidate < *worst
+            {
+                heap.pop();
+                heap.push(candidate);
+            }
+        }
+        stack.extend(node.children.iter());
+    }
+
+    let mut files: Vec<&FsNode> = heap.into_iter().map(|candidate| candidate.node).collect();
     files.sort_unstable_by(|a, b| b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path)));
     files
         .into_iter()
-        .take(n.min(MAX_ROWS))
-        .map(|node| FileEntry::new(node, total))
+        .map(|node| FileEntry::new(node, total, 0))
         .collect()
 }
 
@@ -117,27 +175,34 @@ pub fn top_files(root: &FsNode, n: usize, total: u64) -> Vec<FileEntry> {
 /// useful because NTFS may not update atime on every read.
 pub fn old_files(root: &FsNode, filter: &OldFilter, total: u64, now: SystemTime) -> Vec<FileEntry> {
     let idle = Duration::from_secs(filter.idle_days.saturating_mul(DAY));
-    let mut files = all_files(root);
-    files.retain(|node| {
-        if node.size < filter.min_size {
-            return false;
-        }
-        let stamp = if filter.use_accessed {
-            node.accessed.or(node.modified)
-        } else {
-            node.modified
-        };
-        let Some(stamp) = stamp else {
-            return false;
-        };
-        // A future timestamp means "touched just now", never old.
-        now.duration_since(stamp).unwrap_or_default() >= idle
-    });
-    files.sort_unstable_by(|a, b| b.size.cmp(&a.size));
+    // Keep the elapsed time alongside each node so callers do not have to walk
+    // the tree again just to render the "idle days" column.
+    let mut files: Vec<(&FsNode, u64)> = all_files(root)
+        .into_iter()
+        .filter_map(|node| {
+            if node.size < filter.min_size {
+                return None;
+            }
+            let stamp = if filter.use_accessed {
+                node.accessed.or(node.modified)
+            } else {
+                node.modified
+            };
+            let stamp = stamp?;
+            // A future timestamp means "touched just now", never old.
+            let elapsed = now.duration_since(stamp).unwrap_or_default();
+            if elapsed >= idle {
+                Some((node, elapsed.as_secs() / DAY))
+            } else {
+                None
+            }
+        })
+        .collect();
+    files.sort_unstable_by_key(|(node, _)| std::cmp::Reverse(node.size));
     files
         .into_iter()
         .take(MAX_ROWS)
-        .map(|node| FileEntry::new(node, total))
+        .map(|(node, idle_days)| FileEntry::new(node, total, idle_days))
         .collect()
 }
 
@@ -160,7 +225,7 @@ pub fn by_extension(root: &FsNode, total: u64) -> Vec<ExtensionStat> {
     let mut stats: Vec<ExtensionStat> = map
         .into_iter()
         .map(|(ext, (files, bytes))| ExtensionStat {
-            avg: if files == 0 { 0 } else { bytes / files },
+            avg: bytes.checked_div(files).unwrap_or(0),
             ratio: percent(bytes, total),
             tone: tone_for(bytes, total),
             ext,
@@ -328,5 +393,49 @@ mod tests {
         assert_eq!(csv_field("plain"), "plain");
         assert_eq!(csv_field("a,b"), "\"a,b\"");
         assert_eq!(csv_field("a\"b"), "\"a\"\"b\"");
+    }
+}
+
+#[cfg(test)]
+mod perf_probe {
+    use super::*;
+    use crate::scanner::{scan, ScanHandle};
+    use std::time::Instant;
+
+    // Manual benchmark: scans a real user directory, so it is opt-in via
+    // `cargo test perf_probe -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn probe() {
+        let root = std::path::PathBuf::from(std::env::var("USERPROFILE").unwrap())
+            .join(".rustup");
+        let h = ScanHandle::new();
+        let t = Instant::now();
+        let tree = scan(&root, &h);
+        let scan_ms = t.elapsed().as_millis();
+        let total = tree.size;
+        let files = tree.files;
+        println!("SCAN: {scan_ms}ms  files={files}  dirs={}  size={total}", tree.dirs);
+
+        let t = Instant::now();
+        let tf = top_files(&tree, 50, total);
+        println!("TOP50: {:?} (n={})", t.elapsed(), tf.len());
+
+        let t = Instant::now();
+        let be = by_extension(&tree, total);
+        println!("BY_EXT: {:?} (n={})", t.elapsed(), be.len());
+
+        let t = Instant::now();
+        let ba = by_age(&tree, total, SystemTime::now());
+        println!("BY_AGE: {:?} (n={})", t.elapsed(), ba.len());
+
+        let t = Instant::now();
+        let cov = access_time_coverage(&tree);
+        println!("ATIME_COV: {:?} {cov:?}", t.elapsed());
+
+        let f = OldFilter { min_size: 10*1024*1024, idle_days: 90, use_accessed: true };
+        let t = Instant::now();
+        let of = old_files(&tree, &f, total, SystemTime::now());
+        println!("OLD: {:?} (n={})", t.elapsed(), of.len());
     }
 }
