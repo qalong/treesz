@@ -157,8 +157,21 @@ struct TreemapNodeInfo {
     name: String,
     path: PathBuf,
     size: u64,
+    share: f64,
     is_dir: bool,
     tone: f32,
+}
+
+/// Hover card content for a tile that is too small to paint its own label.
+#[derive(Clone)]
+struct TileHint {
+    path: PathBuf,
+    name: String,
+    size: u64,
+    share: f64,
+    is_dir: bool,
+    /// Tile rect in relative (0..1) canvas coordinates.
+    rect: (f32, f32, f32, f32),
 }
 
 #[derive(Clone)]
@@ -233,6 +246,8 @@ struct TreeszApp {
     show_chart: bool,
     /// Path shown by the lightweight "properties" popup, if any.
     properties_path: Option<PathBuf>,
+    /// Tile currently under the cursor, when its label does not fit.
+    hover_tile: Option<TileHint>,
     toast: Option<String>,
     scan_task: Option<Task<()>>,
     progress_task: Option<Task<()>>,
@@ -342,6 +357,7 @@ impl TreeszApp {
             show_list: config.show_list,
             show_chart: config.show_chart,
             properties_path: None,
+            hover_tile: None,
             toast: None,
             scan_task: None,
             progress_task: None,
@@ -445,6 +461,7 @@ impl TreeszApp {
         self.expanded.clear();
         self.selected = None;
         self.treemap_parent = None;
+        self.hover_tile = None;
         self.filter.clear();
         self.filter_input
             .update(cx, |input, cx| input.set_value("", window, cx));
@@ -611,6 +628,7 @@ impl TreeszApp {
 
     fn select(&mut self, path: PathBuf, is_dir: bool, cx: &mut Context<Self>) {
         self.selected = Some(path.clone());
+        self.hover_tile = None;
         if is_dir {
             // Only expansion changes the table contents. Selecting a file just
             // repaints a row and must not rebuild a million-node analysis.
@@ -626,6 +644,7 @@ impl TreeszApp {
     }
 
     fn treemap_up(&mut self, cx: &mut Context<Self>) {
+        self.hover_tile = None;
         let current = self.treemap_parent.clone().or_else(|| self.root_path.clone());
         if let Some(root) = &self.root
             && let Some(current) = current
@@ -760,6 +779,7 @@ impl TreeszApp {
                 name: node.name.clone(),
                 path: node.path.clone(),
                 size: node.size,
+                share: percent(node.size, parent.size.max(1)),
                 is_dir: node.is_dir,
                 tone: size_tone(node.size, parent.size.max(1)),
             })
@@ -1071,7 +1091,7 @@ impl Render for TreeszApp {
 
         // A hidden side must not leave a fixed-width empty slot, and hiding
         // both panels must still offer an obvious way back.
-        let workspace = if self.show_list && self.show_chart {
+        let workspace_body = if self.show_list && self.show_chart {
             h_resizable("workspace")
                 .with_state(&self.resize_state)
                 .child(
@@ -1139,6 +1159,17 @@ impl Render for TreeszApp {
                 )
                 .into_any_element()
         };
+
+        // `h_resizable` is `size_full()`, so inside this column it would claim
+        // the whole window height and push the status bar out of view. Give it
+        // a flex slot that can shrink instead.
+        let workspace = div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .w_full()
+            .child(workspace_body);
 
         div()
             .relative()
@@ -1256,16 +1287,29 @@ impl TreeszApp {
             )
             .child(
                 div()
+                    .id("treemap-canvas")
                     .relative()
                     .flex_1()
                     .min_h_0()
                     .p_2()
                     .overflow_hidden()
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        // Leaving the canvas drops a hint left behind by a tile
+                        // that is no longer hovered.
+                        if !*hovered && this.hover_tile.take().is_some() {
+                            cx.notify();
+                        }
+                    }))
                     .children(
                         tiles
                             .iter()
                             .map(|(info, tile)| self.render_tile(info, *tile, cx))
                             .collect::<Vec<_>>(),
+                    )
+                    .children(
+                        self.hover_tile
+                            .as_ref()
+                            .map(|hint| self.render_tile_hint(hint)),
                     ),
             )
             .child(self.render_legend(tiles))
@@ -1827,40 +1871,38 @@ impl TreeszApp {
             )
     }
 
-    /// Contextual controls for the active analysis tab.
+    /// Contextual controls for the active analysis tab. Every option is drawn
+    /// as its own chip so both the current choice and the alternatives stay
+    /// visible, instead of hiding them behind a cycling button.
     fn render_analysis_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let chip = |id: &'static str, label: String, action: usize| {
+        // Action codes: 0..=3 top-N, 10..=14 minimum size, 20..=24 idle days,
+        // 30/31 time basis, 40/41 distribution mode.
+        let chip = |id: (&'static str, usize), label: String, selected: bool, action: u16| {
             div()
                 .id(id)
                 .h(px(20.))
                 .px_2()
                 .rounded_sm()
                 .flex()
+                .flex_shrink_0()
                 .items_center()
-                .gap_1()
-                .bg(panel_alt())
-                .text_color(ink_soft())
-                .hover(|style| style.text_color(accent()))
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .border_1()
+                .border_color(if selected { accent_dim() } else { hsl(0.0, 0.0, 1.0, 0.0) })
+                .bg(if selected { accent_dim() } else { panel_alt() })
+                .text_color(if selected { accent() } else { ink_soft() })
+                .hover(move |style| style.text_color(accent()))
                 .child(label)
                 .on_click(cx.listener(move |this: &mut Self, _, _, cx| {
                     match action {
-                        0 => {
-                            this.top_n = TOP_N_STEPS
-                                .iter()
-                                .position(|n| *n == this.top_n)
-                                .map(|i| (i + 1) % TOP_N_STEPS.len())
-                                .map(|i| TOP_N_STEPS[i])
-                                .unwrap_or(TOP_N_STEPS[0]);
-                        }
-                        1 => this.min_size_step = (this.min_size_step + 1) % MIN_SIZE_STEPS_MB.len(),
-                        2 => this.idle_day_step = (this.idle_day_step + 1) % IDLE_DAY_STEPS.len(),
-                        3 => this.use_accessed = !this.use_accessed,
-                        4 => {
-                            this.dist_mode = match this.dist_mode {
-                                DistMode::Extension => DistMode::Age,
-                                DistMode::Age => DistMode::Extension,
-                            };
-                        }
+                        0..=3 => this.top_n = TOP_N_STEPS[action as usize],
+                        10..=14 => this.min_size_step = (action - 10) as usize,
+                        20..=24 => this.idle_day_step = (action - 20) as usize,
+                        30 => this.use_accessed = true,
+                        31 => this.use_accessed = false,
+                        40 => this.dist_mode = DistMode::Extension,
+                        41 => this.dist_mode = DistMode::Age,
                         _ => {}
                     }
                     cx.notify();
@@ -1868,78 +1910,135 @@ impl TreeszApp {
                 .into_any_element()
         };
 
-        let row = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .h(px(30.))
-            .px_3()
-            .flex_shrink_0()
-            .border_b_1()
-            .border_color(line());
+        let row = || {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .h(px(28.))
+                .px_3()
+                .flex_shrink_0()
+                .overflow_hidden()
+        };
+        let label =
+            |text: &'static str| div().flex_shrink_0().text_color(ink_faint()).child(text);
 
         match self.panel_tab {
-            PanelTab::Tree => row
-                .child(div().text_color(ink_faint()).child("排序"))
+            PanelTab::Tree => div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .h(px(30.))
+                .px_3()
+                .flex_shrink_0()
+                .border_b_1()
+                .border_color(line())
+                .child(label("排序"))
                 .child(self.sort_chip(SortKey::Size, "大小", IconName::ArrowDown, cx))
                 .child(self.sort_chip(SortKey::Name, "名称", IconName::SortAscending, cx))
                 .child(self.sort_chip(SortKey::Files, "文件", IconName::FileText, cx))
                 .child(self.sort_chip(SortKey::Date, "日期", IconName::Calendar, cx))
                 .child(div().flex_1())
-                .child(div().truncate().text_color(ink_faint()).child("标题栏过滤框按名称检索")),
-            PanelTab::TopFiles => row
-                .child(div().text_color(ink_faint()).child("数量"))
-                .child(chip("top-n", format!("TOP {}", self.top_n), 0))
+                .child(
+                    div()
+                        .truncate()
+                        .text_color(ink_faint())
+                        .child("标题栏过滤框按名称检索"),
+                )
+                .into_any_element(),
+            PanelTab::TopFiles => row()
+                .border_b_1()
+                .border_color(line())
+                .child(label("数量"))
+                .children(TOP_N_STEPS.iter().enumerate().map(|(index, n)| {
+                    chip(("top-n", index), n.to_string(), self.top_n == *n, index as u16)
+                }))
                 .child(div().flex_1())
                 .child(
                     div()
                         .truncate()
                         .text_color(ink_faint())
-                        .child("点击切换 20 / 50 / 100 / 200"),
-                ),
+                        .child("按文件大小降序"),
+                )
+                .into_any_element(),
             PanelTab::OldFiles => {
                 let (with_atime, total) = self.atime_coverage;
                 let hint = if total > 0 && with_atime * 2 < total {
-                    "访问时间可能不可靠 (建议切到修改时间)"
+                    "访问时间可能不可靠，建议改用修改时间"
                 } else {
                     ""
                 };
-                row.child(div().text_color(ink_faint()).child("大于"))
-                    .child(chip(
-                        "min-size",
-                        format!("{} MB", MIN_SIZE_STEPS_MB[self.min_size_step]),
-                        1,
-                    ))
-                    .child(div().text_color(ink_faint()).child("闲置超过"))
-                    .child(chip(
-                        "idle-days",
-                        format!("{} 天", IDLE_DAY_STEPS[self.idle_day_step]),
-                        2,
-                    ))
-                    .child(chip(
-                        "time-basis",
-                        if self.use_accessed { "按访问时间" } else { "按修改时间" }.to_string(),
-                        3,
-                    ))
-                    .child(div().flex_1())
-                    .child(div().truncate().text_color(accent()).child(hint))
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_shrink_0()
+                    .border_b_1()
+                    .border_color(line())
+                    .child(
+                        row()
+                            .child(label("文件 ≥"))
+                            .children(MIN_SIZE_STEPS_MB.iter().enumerate().map(|(index, mb)| {
+                                let text = if *mb >= 1024 {
+                                    format!("{} GB", mb / 1024)
+                                } else {
+                                    format!("{} MB", mb)
+                                };
+                                chip(
+                                    ("min-size", index),
+                                    text,
+                                    self.min_size_step == index,
+                                    (10 + index) as u16,
+                                )
+                            }))
+                            .child(label("闲置 ≥"))
+                            .children(IDLE_DAY_STEPS.iter().enumerate().map(|(index, days)| {
+                                chip(
+                                    ("idle-days", index),
+                                    format!("{} 天", days),
+                                    self.idle_day_step == index,
+                                    (20 + index) as u16,
+                                )
+                            })),
+                    )
+                    .child(
+                        row()
+                            .child(label("时间基准"))
+                            .child(chip(
+                                ("basis-accessed", 0),
+                                "访问时间".to_string(),
+                                self.use_accessed,
+                                30,
+                            ))
+                            .child(chip(
+                                ("basis-modified", 0),
+                                "修改时间".to_string(),
+                                !self.use_accessed,
+                                31,
+                            ))
+                            .child(div().flex_1())
+                            .child(div().truncate().text_color(accent()).child(hint)),
+                    )
+                    .into_any_element()
             }
-            PanelTab::Distribution => row
+            PanelTab::Distribution => row()
+                .border_b_1()
+                .border_color(line())
+                .child(label("维度"))
                 .child(chip(
-                    "dist-mode",
-                    match self.dist_mode {
-                        DistMode::Extension => "按文件类型".to_string(),
-                        DistMode::Age => "按文件年龄".to_string(),
-                    },
-                    4,
+                    ("dist-extension", 0),
+                    "按文件类型".to_string(),
+                    self.dist_mode == DistMode::Extension,
+                    40,
+                ))
+                .child(chip(
+                    ("dist-age", 0),
+                    "按文件年龄".to_string(),
+                    self.dist_mode == DistMode::Age,
+                    41,
                 ))
                 .child(div().flex_1())
-                .child(
-                    div()
-                        .truncate()
-                        .text_color(ink_faint())
-                        .child("按占用空间排序"),
-                ),
+                .child(div().truncate().text_color(ink_faint()).child("按占用空间排序"))
+                .into_any_element(),
         }
     }
 
@@ -2143,7 +2242,9 @@ impl TreeszApp {
                     )
                     .child(
                         div()
-                            .w(px(38.))
+                            .w(px(46.))
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .text_right()
                             .text_color(ink_soft())
                             .child(format!("{:.1}%", entry.ratio)),
@@ -2238,7 +2339,9 @@ impl TreeszApp {
                     )
                     .child(
                         div()
-                            .w(px(38.))
+                            .w(px(46.))
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .text_right()
                             .text_color(ink_soft())
                             .child(format!("{:.1}%", stat.ratio)),
@@ -2317,7 +2420,9 @@ impl TreeszApp {
                     )
                     .child(
                         div()
-                            .w(px(38.))
+                            .w(px(46.))
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .text_right()
                             .text_color(ink_soft())
                             .child(format!("{:.1}%", bucket.ratio)),
@@ -2477,7 +2582,9 @@ impl TreeszApp {
                     )
                     .child(
                         div()
-                            .w(px(38.))
+                            .w(px(46.))
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .text_right()
                             .text_color(ink_soft())
                             .child(format!("{:.1}%", row.ratio)),
@@ -2543,6 +2650,16 @@ impl TreeszApp {
         } else {
             String::new()
         };
+        // Too small for its own label: expose the same information on hover.
+        let hint = label.is_empty().then(|| TileHint {
+            path: info.path.clone(),
+            name: info.name.clone(),
+            size: info.size,
+            share: info.share,
+            is_dir: info.is_dir,
+            rect: (tile.x as f32, tile.y as f32, tile.w as f32, tile.h as f32),
+        });
+        let hint_path = info.path.clone();
         let detail = if tile.w > 0.18 && tile.h > 0.18 {
             human_size(info.size)
         } else {
@@ -2560,8 +2677,22 @@ impl TreeszApp {
             .border_color(border_tint)
             .hover(move |style| style.bg(hover_tint))
             .id(("treesz-tile", tile.key))
+            .on_hover(cx.listener(move |this, hovered, _, cx| {
+                if *hovered {
+                    if let Some(hint) = &hint
+                        && this.hover_tile.as_ref().map(|shown| &shown.path) != Some(&hint.path)
+                    {
+                        this.hover_tile = Some(hint.clone());
+                        cx.notify();
+                    }
+                } else if this.hover_tile.as_ref().map(|shown| &shown.path) == Some(&hint_path) {
+                    this.hover_tile = None;
+                    cx.notify();
+                }
+            }))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.selected = Some(path.clone());
+                this.hover_tile = None;
                 if is_dir {
                     this.touch_view();
                     this.treemap_parent = Some(path.clone());
@@ -2584,6 +2715,50 @@ impl TreeszApp {
                     .child(div().truncate().text_xs().child(detail)),
             )
             .into_any_element()
+    }
+
+    /// Hover card for a tile whose label does not fit. Kept inside the canvas
+    /// by clamping to a percentage range instead of pixel math, so it also
+    /// works when the chart panel is dragged narrow.
+    fn render_tile_hint(&self, hint: &TileHint) -> AnyElement {
+        let (x, y, _w, h) = hint.rect;
+        let left = x.clamp(0.0, 0.58);
+        let mut card = div()
+            .absolute()
+            .w(relative(0.42))
+            .max_w(px(230.))
+            .p_2()
+            .rounded_md()
+            .border_1()
+            .border_color(line())
+            .bg(panel_alt())
+            .text_xs()
+            .child(
+                div()
+                    .truncate()
+                    .font_medium()
+                    .text_color(ink())
+                    .child(hint.name.clone()),
+            )
+            .child(
+                div()
+                    .pt_1()
+                    .truncate()
+                    .text_color(ink_soft())
+                    .child(format!(
+                        "{} · {} · 占 {:.1}%",
+                        if hint.is_dir { "文件夹" } else { "文件" },
+                        human_size(hint.size),
+                        hint.share
+                    )),
+            );
+        card = card.left(relative(left));
+        card = if y + h < 0.8 {
+            card.top(relative(y + h))
+        } else {
+            card.bottom(px(6.))
+        };
+        card.into_any_element()
     }
 
     fn render_legend(&self, tiles: &[(TreemapNodeInfo, Tile)]) -> impl IntoElement {
