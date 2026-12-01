@@ -3388,7 +3388,7 @@ fn version_is_newer(latest: &str, current: &str) -> bool {
 /// Fetch the latest stable release from GitHub and compare with the running
 /// version. Runs on a background thread (blocking HTTP) so the UI never stalls.
 fn check_latest_release(current: &str) -> UpdateCheck {
-    const API: &str = "https://api.github.com/repos/qalon/treesz/releases/latest";
+    const API: &str = "https://api.github.com/repos/qalong/treesz/releases/latest";
     let client = match reqwest::blocking::Client::builder()
         .user_agent(concat!("treesz/", env!("CARGO_PKG_VERSION")))
         .timeout(std::time::Duration::from_secs(10))
