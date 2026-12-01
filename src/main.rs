@@ -49,6 +49,23 @@ enum SortKey {
     Name,
     Files,
     Date,
+    Created,
+    Accessed,
+    Type,
+}
+
+impl ColumnId {
+    /// Which key a header click on this column sorts by.
+    fn sort_key(self) -> SortKey {
+        match self {
+            ColumnId::Size | ColumnId::Ratio => SortKey::Size,
+            ColumnId::Count => SortKey::Files,
+            ColumnId::Date => SortKey::Date,
+            ColumnId::Type => SortKey::Type,
+            ColumnId::Created => SortKey::Created,
+            ColumnId::Accessed => SortKey::Accessed,
+        }
+    }
 }
 
 /// Which analysis view occupies the left panel.
@@ -258,6 +275,9 @@ struct TreeszApp {
     expanded: HashSet<PathBuf>,
     selected: Option<PathBuf>,
     treemap_parent: Option<PathBuf>,
+    /// Folder navigation history for the back/forward buttons.
+    nav_history: Vec<PathBuf>,
+    nav_index: usize,
     filter: String,
     sort: SortKey,
     sort_desc: bool,
@@ -375,6 +395,8 @@ impl TreeszApp {
             expanded: HashSet::new(),
             selected: None,
             treemap_parent: None,
+            nav_history: Vec::new(),
+            nav_index: 0,
             filter: String::new(),
             sort: SortKey::Size,
             sort_desc: true,
@@ -475,6 +497,17 @@ impl TreeszApp {
         self.config.save();
     }
 
+    /// Clicking a header sorts by that column; clicking it again flips direction.
+    fn set_sort(&mut self, key: SortKey, cx: &mut Context<Self>) {
+        if self.sort == key {
+            self.sort_desc = !self.sort_desc;
+        } else {
+            self.sort = key;
+            self.sort_desc = key != SortKey::Name && key != SortKey::Type;
+        }
+        cx.notify();
+    }
+
     fn column_visible(&self, column: ColumnId) -> bool {
         self.config.col_visible & (1u32 << column as u32) != 0
     }
@@ -525,13 +558,36 @@ impl TreeszApp {
         out
     }
 
-    fn header_cell(&self, column: ColumnId, label: &'static str, right: bool) -> (ColumnId, AnyElement) {
+    fn header_cell(
+        &self,
+        column: ColumnId,
+        label: &'static str,
+        right: bool,
+        cx: &mut Context<Self>,
+    ) -> (ColumnId, AnyElement) {
+        let key = column.sort_key();
+        let active = self.sort == key;
+        let arrow = if active {
+            if self.sort_desc { " ↓" } else { " ↑" }
+        } else {
+            ""
+        };
         let cell = div()
+            .id(("sort-header", column as usize))
             .w(px(self.col_width(column)))
+            .h(px(24.))
             .flex_shrink_0()
-            .when(right, |this| this.text_right().pr_3())
+            .flex()
+            .items_center()
+            .when(right, |this| this.justify_end().pr_3())
             .when(!right, |this| this.px_3())
-            .child(label)
+            .cursor_pointer()
+            .text_color(if active { accent() } else { ink_faint() })
+            .hover(|style| style.text_color(accent()))
+            .child(format!("{}{}", label, arrow))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.set_sort(key, cx);
+            }))
             .into_any_element();
         (column, cell)
     }
@@ -658,7 +714,9 @@ impl TreeszApp {
                 view.analysis_cache = None;
                 view.tiles_cache = None;
                 view.root = Some(Arc::new(result));
-                view.root_path = Some(path);
+                view.root_path = Some(path.clone());
+                view.nav_history = vec![path];
+                view.nav_index = 0;
                 view.scanning = false;
                 view.scan_elapsed = view
                     .scan_started
@@ -785,6 +843,8 @@ impl TreeszApp {
         }));
     }
 
+    /// Select a row. Folder selections are recorded as navigation steps so the
+    /// back/forward buttons can retrace them; file selections only repaint.
     fn select(&mut self, path: PathBuf, is_dir: bool, cx: &mut Context<Self>) {
         self.selected = Some(path.clone());
         self.hover_tile = None;
@@ -797,8 +857,59 @@ impl TreeszApp {
             } else {
                 self.expanded.insert(path.clone());
             }
-            self.treemap_parent = Some(path);
+            self.treemap_parent = Some(path.clone());
+            self.push_nav(path);
         }
+        cx.notify();
+    }
+
+    /// Append a folder to the navigation history, dropping any forward entries.
+    fn push_nav(&mut self, path: PathBuf) {
+        if self.nav_history.get(self.nav_index) == Some(&path) {
+            return;
+        }
+        self.nav_history.truncate(self.nav_index + 1);
+        self.nav_history.push(path);
+        self.nav_index = self.nav_history.len() - 1;
+    }
+
+    fn can_go_back(&self) -> bool {
+        self.nav_index > 0
+    }
+
+    fn can_go_forward(&self) -> bool {
+        self.nav_index + 1 < self.nav_history.len()
+    }
+
+    fn nav_back(&mut self, cx: &mut Context<Self>) {
+        if !self.can_go_back() {
+            return;
+        }
+        self.nav_index -= 1;
+        self.apply_nav(cx);
+    }
+
+    fn nav_forward(&mut self, cx: &mut Context<Self>) {
+        if !self.can_go_forward() {
+            return;
+        }
+        self.nav_index += 1;
+        self.apply_nav(cx);
+    }
+
+    /// Restore the visible state from the current history entry.
+    fn apply_nav(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.nav_history.get(self.nav_index).cloned() else {
+            return;
+        };
+        self.hover_tile = None;
+        self.touch_view();
+        self.selected = Some(path.clone());
+        self.treemap_parent = if self.root_path.as_ref() == Some(&path) {
+            None
+        } else {
+            Some(path)
+        };
         cx.notify();
     }
 
@@ -808,8 +919,24 @@ impl TreeszApp {
         if let Some(root) = &self.root
             && let Some(current) = current
         {
-            self.treemap_parent = find_parent(root, &current)
-                .filter(|parent| parent != &root.path);
+            let parent = find_parent(root, &current).filter(|parent| parent != &root.path);
+            if let Some(parent) = parent {
+                self.treemap_parent = if parent == root.path {
+                    None
+                } else {
+                    Some(parent.clone())
+                };
+                // Walking up is navigation too, so back/forward stay in sync.
+                if self.nav_history.get(self.nav_index) != Some(&parent) {
+                    if let Some(index) = self.nav_history.iter().rposition(|p| *p == parent) {
+                        self.nav_index = index;
+                    } else {
+                        self.push_nav(parent);
+                    }
+                }
+            } else {
+                self.treemap_parent = None;
+            }
         }
         cx.notify();
     }
@@ -1051,6 +1178,13 @@ fn sort_nodes(nodes: &mut Vec<&FsNode>, key: SortKey, desc: bool) {
             SortKey::Name => cmp_name(&a.name, &b.name),
             SortKey::Files => a.files.cmp(&b.files),
             SortKey::Date => a.modified.cmp(&b.modified),
+            SortKey::Created => a.created.cmp(&b.created),
+            SortKey::Accessed => a.accessed.cmp(&b.accessed),
+            SortKey::Type => {
+                let ta = file_type_label(&a.name, a.is_dir);
+                let tb = file_type_label(&b.name, b.is_dir);
+                cmp_name(&ta, &tb)
+            }
         };
         if desc {
             order.reverse()
@@ -1481,9 +1615,20 @@ impl TreeszApp {
                             }),
                     )
                     .child(
-                        Button::new("up")
-                            .ghost()
-                            .icon(IconName::ArrowLeft)
+                        // Compact icon button: the hover background stays inside
+                        // the 28px header instead of overlapping its bottom rule.
+                        div()
+                            .id("treemap-up")
+                            .w(px(20.))
+                            .h(px(20.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_color(ink_soft())
+                            .hover(|style| style.bg(panel_alt()).text_color(accent()))
+                            .child(Icon::new(IconName::ArrowLeft).xsmall())
                             .on_click(cx.listener(|this, _, _, cx| this.treemap_up(cx))),
                     ),
             )
@@ -1705,9 +1850,16 @@ impl TreeszApp {
             .bg(panel_bg())
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
                     // 输入框、按钮等控件已经消费了这次按下，不要把它变成窗口拖拽。
                     if window.default_prevented() {
+                        return;
+                    }
+                    // Standard titlebar behavior: a double click on empty space
+                    // toggles maximize/restore, even over the theme/palette
+                    // buttons that sit next to the search box.
+                    if event.click_count == 2 {
+                        toggle_window_zoom(window);
                         return;
                     }
                     // 标题栏上的文字不应启动文本选择（否则会吞掉拖拽后的鼠标释放）。
@@ -1753,6 +1905,22 @@ impl TreeszApp {
                     .child(div().font_medium().text_color(ink()).child("treesz")),
             )
             .child(
+                Button::new("nav-back")
+                    .ghost()
+                    .icon(IconName::ArrowLeft)
+                    .disabled(!self.can_go_back())
+                    .tooltip("后退：返回上次选中的文件夹")
+                    .on_click(cx.listener(|this, _, _, cx| this.nav_back(cx))),
+            )
+            .child(
+                Button::new("nav-forward")
+                    .ghost()
+                    .icon(IconName::ArrowRight)
+                    .disabled(!self.can_go_forward())
+                    .tooltip("前进：前往下一个文件夹")
+                    .on_click(cx.listener(|this, _, _, cx| this.nav_forward(cx))),
+            )
+            .child(
                 div().w(px(340.)).child(
                     Input::new(&self.path_input)
                         .prefix(Icon::new(IconName::Folder).xsmall()),
@@ -1766,8 +1934,10 @@ impl TreeszApp {
             )
             .child(
                 Button::new("scan")
-                    .primary()
                     .icon(IconName::Play)
+                    .when(self.scanning, |b| b.primary().loading(true))
+                    .when(!self.scanning, |b| b.ghost())
+                    .tooltip(if self.scanning { "正在扫描…" } else { "开始扫描" })
                     .on_click(cx.listener(|this, _, window, cx| {
                         let text = this.path_input.read(cx).value().to_string();
                         this.scan(text, window, cx);
@@ -2128,26 +2298,14 @@ impl TreeszApp {
             |text: &'static str| div().flex_shrink_0().text_color(ink_faint()).child(text);
 
         match self.panel_tab {
-            PanelTab::Tree => div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .h(px(30.))
-                .px_3()
-                .flex_shrink_0()
+            PanelTab::Tree => row()
                 .border_b_1()
                 .border_color(line())
-                .child(label("排序"))
-                .child(self.sort_chip(SortKey::Size, "大小", IconName::ArrowDown, cx))
-                .child(self.sort_chip(SortKey::Name, "名称", IconName::SortAscending, cx))
-                .child(self.sort_chip(SortKey::Files, "文件", IconName::FileText, cx))
-                .child(self.sort_chip(SortKey::Date, "日期", IconName::Calendar, cx))
-                .child(div().flex_1())
                 .child(
                     div()
                         .truncate()
                         .text_color(ink_faint())
-                        .child("标题栏过滤框按名称检索"),
+                        .child("点击列标题排序 · 标题栏过滤框按名称检索"),
                 )
                 .into_any_element(),
             PanelTab::TopFiles => row()
@@ -2328,13 +2486,13 @@ impl TreeszApp {
         let mut cells = Vec::new();
         match self.panel_tab {
             PanelTab::Tree => {
-                cells.push(self.header_cell(ColumnId::Size, "大小", true));
-                cells.push(self.header_cell(ColumnId::Ratio, "占比", false));
-                cells.push(self.header_cell(ColumnId::Count, "文件", true));
-                cells.push(self.header_cell(ColumnId::Date, "修改日期", true));
-                cells.push(self.header_cell(ColumnId::Type, "类型", false));
-                cells.push(self.header_cell(ColumnId::Created, "创建日期", true));
-                cells.push(self.header_cell(ColumnId::Accessed, "最后访问", true));
+                cells.push(self.header_cell(ColumnId::Size, "大小", true, cx));
+                cells.push(self.header_cell(ColumnId::Ratio, "占比", false, cx));
+                cells.push(self.header_cell(ColumnId::Count, "文件", true, cx));
+                cells.push(self.header_cell(ColumnId::Date, "修改日期", true, cx));
+                cells.push(self.header_cell(ColumnId::Type, "类型", false, cx));
+                cells.push(self.header_cell(ColumnId::Created, "创建日期", true, cx));
+                cells.push(self.header_cell(ColumnId::Accessed, "最后访问", true, cx));
             }
             PanelTab::TopFiles | PanelTab::OldFiles => {
                 let date_label = if self.panel_tab == PanelTab::TopFiles {
@@ -2342,17 +2500,17 @@ impl TreeszApp {
                 } else {
                     "闲置 / 日期"
                 };
-                cells.push(self.header_cell(ColumnId::Size, "大小", true));
-                cells.push(self.header_cell(ColumnId::Ratio, "占比", false));
-                cells.push(self.header_cell(ColumnId::Date, date_label, true));
-                cells.push(self.header_cell(ColumnId::Type, "类型", false));
-                cells.push(self.header_cell(ColumnId::Created, "创建日期", true));
-                cells.push(self.header_cell(ColumnId::Accessed, "最后访问", true));
+                cells.push(self.header_cell(ColumnId::Size, "大小", true, cx));
+                cells.push(self.header_cell(ColumnId::Ratio, "占比", false, cx));
+                cells.push(self.header_cell(ColumnId::Date, date_label, true, cx));
+                cells.push(self.header_cell(ColumnId::Type, "类型", false, cx));
+                cells.push(self.header_cell(ColumnId::Created, "创建日期", true, cx));
+                cells.push(self.header_cell(ColumnId::Accessed, "最后访问", true, cx));
             }
             PanelTab::Distribution => {
-                cells.push(self.header_cell(ColumnId::Count, "文件数", true));
-                cells.push(self.header_cell(ColumnId::Size, "占用", true));
-                cells.push(self.header_cell(ColumnId::Ratio, "占比", false));
+                cells.push(self.header_cell(ColumnId::Count, "文件数", true, cx));
+                cells.push(self.header_cell(ColumnId::Size, "占用", true, cx));
+                cells.push(self.header_cell(ColumnId::Ratio, "占比", false, cx));
             }
         }
 
@@ -2367,6 +2525,27 @@ impl TreeszApp {
                 }
             }
         };
+        // The leading name/type column sorts too on the tree & file tables.
+        let sortable_first = self.panel_tab != PanelTab::Distribution;
+        let name_active = sortable_first && self.sort == SortKey::Name;
+        let name_arrow = if name_active {
+            if self.sort_desc { " ↓" } else { " ↑" }
+        } else {
+            ""
+        };
+        let first_cell = div()
+            .id("sort-header-name")
+            .flex_1()
+            .min_w_0()
+            .pl_3()
+            .truncate()
+            .when(sortable_first, |this| {
+                this.cursor_pointer()
+                    .text_color(if name_active { accent() } else { ink_faint() })
+                    .hover(|style| style.text_color(accent()))
+                    .on_click(cx.listener(|this, _, _, cx| this.set_sort(SortKey::Name, cx)))
+            })
+            .child(format!("{}{}", first, name_arrow));
 
         div()
             .id("analysis-header")
@@ -2381,7 +2560,7 @@ impl TreeszApp {
             .context_menu(move |menu, _, _| {
                 build_column_menu(menu, weak.clone(), &columns)
             })
-            .child(div().flex_1().min_w_0().pl_3().truncate().child(first))
+            .child(first_cell)
             .children(self.header_cells(cells, cx))
             .into_any_element()
     }
@@ -2551,34 +2730,6 @@ impl TreeszApp {
                 ),
                 self.ratio_cell(ColumnId::Ratio, bucket.ratio, tint),
             ]))
-            .into_any_element()
-    }
-
-    fn sort_chip(
-        &self,
-        key: SortKey,
-        label: &'static str,
-        icon: IconName,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let active = self.sort == key;
-        div()
-            .id(("sort-chip", key as usize))
-            .h(px(20.))
-            .px_2()
-            .rounded_sm()
-            .flex()
-            .items_center()
-            .gap_1()
-            .bg(if active { panel_alt() } else { panel_bg() })
-            .text_color(if active { accent() } else { ink_soft() })
-            .child(Icon::new(icon).xsmall())
-            .child(label)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.sort = key;
-                this.sort_desc = key != SortKey::Name;
-                cx.notify();
-            }))
             .into_any_element()
     }
 
@@ -2795,6 +2946,7 @@ impl TreeszApp {
                     this.touch_view();
                     this.treemap_parent = Some(path.clone());
                     this.expanded.insert(path.clone());
+                    this.push_nav(path.clone());
                 }
                 cx.notify();
             }))
