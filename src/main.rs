@@ -29,9 +29,10 @@ use gpui_kit::{ClipboardItem, InteractiveElement, StatefulInteractiveElement, We
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use scanner::{FsNode, ScanHandle};
 use std::collections::HashSet;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 use treemap::{squarify, Tile, TreemapItem};
 
@@ -233,8 +234,17 @@ struct TileHint {
 enum UpdateCheck {
     Checking,
     UpToDate,
-    Available { version: String, url: String },
+    Available {
+        version: String,
+        download_url: String,
+    },
     Error(String),
+}
+
+/// Shared download counters, written on the background thread and read by the UI.
+struct DownloadProgress {
+    done: AtomicU64,
+    total: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -314,9 +324,17 @@ struct TreeszApp {
     properties_path: Option<PathBuf>,
     /// Validation error shown as a modal card when a scan cannot start.
     scan_error: Option<String>,
-    /// Result of a GitHub Releases update check, shown as a modal card.
+    /// Result of the latest GitHub Releases check. Auto checks only show a badge.
     update_check: Option<UpdateCheck>,
+    /// Whether the update modal is open (startup checks never open it).
+    update_modal: bool,
     update_task: Option<Task<()>>,
+    /// Timer that hides the transient "up to date" titlebar status.
+    update_hide_task: Option<Task<()>>,
+    download_progress: Option<Arc<DownloadProgress>>,
+    download_task: Option<Task<()>>,
+    download_poll_task: Option<Task<()>>,
+    downloaded_path: Option<PathBuf>,
     /// Tile currently under the cursor, when its label does not fit.
     hover_tile: Option<TileHint>,
     toast: Option<String>,
@@ -433,7 +451,13 @@ impl TreeszApp {
             properties_path: None,
             scan_error: None,
             update_check: None,
+            update_modal: false,
             update_task: None,
+            update_hide_task: None,
+            download_progress: None,
+            download_task: None,
+            download_poll_task: None,
+            downloaded_path: None,
             hover_tile: None,
             toast: None,
             scan_task: None,
@@ -455,6 +479,8 @@ impl TreeszApp {
             _filter_subscription: filter_subscription,
         };
         this.apply_theme(cx);
+        // 启动时静默检查一次：只更新标题栏角标，不弹窗打扰用户。
+        this.check_update(false, cx);
         PALETTE.store(palette.to_code(), Ordering::Relaxed);
         COLUMN_VISIBILITY.store(col_visible, Ordering::Relaxed);
         this
@@ -824,10 +850,20 @@ impl TreeszApp {
         cx.notify();
     }
 
-    /// Query the latest GitHub Release and tell the user whether a newer
-    /// version exists. The network call runs off the UI thread.
-    fn check_update(&mut self, cx: &mut Context<Self>) {
+    /// Query the latest GitHub Release. A manual check opens the modal; the
+    /// startup check stays silent and only drives the titlebar badge.
+    fn check_update(&mut self, manual: bool, cx: &mut Context<Self>) {
+        // 启动静默检查也要显示“检查中”，否则用户看不出是否正在检查。
         self.update_check = Some(UpdateCheck::Checking);
+        if manual {
+            self.update_modal = true;
+        }
+        logging::info(if manual {
+            "手动检查更新…"
+        } else {
+            "启动检查更新…"
+        });
+        self.update_hide_task = None;
         cx.notify();
 
         self.update_task = Some(cx.spawn(async move |this, cx| {
@@ -836,10 +872,106 @@ impl TreeszApp {
                     check_latest_release(env!("CARGO_PKG_VERSION"))
                 })
                 .await;
+            if let UpdateCheck::Error(ref err) = result {
+                logging::warn(format!("检查更新失败：{}", err));
+            }
+            let hide_after = matches!(result, UpdateCheck::UpToDate);
             let _ = this.update(cx, |view, cx| {
                 view.update_check = Some(result);
                 cx.notify();
             });
+            if hide_after {
+                // “已是最新”只是短暂反馈，几秒后恢复默认按钮，避免长期占位。
+                let _ = this.update(cx, |view, cx| {
+                    view.update_hide_task = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_secs(5))
+                            .await;
+                        let _ = this.update(cx, |view, cx| {
+                            if view.update_modal {
+                                return;
+                            }
+                            if matches!(view.update_check, Some(UpdateCheck::UpToDate)) {
+                                view.update_check = None;
+                            }
+                            view.update_hide_task = None;
+                            cx.notify();
+                        });
+                    }));
+                    cx.notify();
+                });
+            }
+        }));
+    }
+
+    /// Download the release zip into the user's Downloads folder. The HTTP
+    /// work runs off the UI thread; byte counters are shared via atomics.
+    fn download_update(&mut self, cx: &mut Context<Self>) {
+        let (version, download_url) = match self.update_check.as_ref() {
+            Some(UpdateCheck::Available { version, download_url, .. }) => {
+                (version.clone(), download_url.clone())
+            }
+            _ => return,
+        };
+        if download_url.is_empty() {
+            cx.open_url("https://github.com/qalong/treesz/releases/latest");
+            return;
+        }
+
+        let progress = Arc::new(DownloadProgress {
+            done: AtomicU64::new(0),
+            total: AtomicU64::new(0),
+        });
+        self.download_progress = Some(progress.clone());
+        self.downloaded_path = None;
+        cx.notify();
+
+        self.download_task = Some(cx.spawn(async move |this, cx| {
+            let version = version.clone();
+            let url = download_url.clone();
+            let counters = progress.clone();
+            let result = cx
+                .background_spawn(async move {
+                    download_release_to_disk(&version, &url, &counters)
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                match result {
+                    Ok(path) => {
+                        logging::info(format!("更新包已下载：{}", path.display()));
+                        view.downloaded_path = Some(path.clone());
+                        view.toast = Some(format!("更新包已保存到：{}", path.display()));
+                    }
+                    Err(err) => {
+                        logging::warn(format!("下载更新失败：{}", err));
+                        view.toast = Some(err);
+                    }
+                }
+                view.download_progress = None;
+                view.download_task = None;
+                cx.notify();
+            });
+        }));
+
+        self.download_poll_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                let alive = this
+                    .update(cx, |view, cx| {
+                        if view.download_progress.is_none() {
+                            return false;
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+            }
         }));
     }
 
@@ -1653,8 +1785,10 @@ impl Render for TreeszApp {
             .when_some(self.scan_error.clone(), |this, message| {
                 this.child(self.render_scan_error(&message, cx))
             })
-            .when_some(self.update_check.as_ref(), |this, check| {
-                this.child(self.render_update_check(check, cx))
+            .when(self.update_modal, |this| {
+                this.when_some(self.update_check.as_ref(), |this, check| {
+                    this.child(self.render_update_check(check, cx))
+                })
             })
     }
 }
@@ -1917,9 +2051,9 @@ impl TreeszApp {
             )
     }
 
-    /// Modal card for the "check for updates" action.
+    /// Update modal, including the in-app zip download.
     fn render_update_check(&self, check: &UpdateCheck, cx: &mut Context<Self>) -> impl IntoElement {
-        let (icon, title, body, action_label) = match check {
+        let (icon, title, default_body, close_label) = match check {
             UpdateCheck::Checking => (
                 IconName::RefreshCw,
                 "检查更新",
@@ -1932,26 +2066,37 @@ impl TreeszApp {
                 format!("当前版本 v{}，没有可用的更新。", env!("CARGO_PKG_VERSION")),
                 Some("关闭"),
             ),
-            UpdateCheck::Available { version, url: _ } => (
+            UpdateCheck::Available { version, download_url: _ } => (
                 IconName::ArrowUp,
                 "发现新版本",
-                format!("新版本 v{} 已发布，可前往下载页面获取。", version),
-                Some("前往下载"),
+                format!("新版本 v{} 已发布，可直接在应用内下载更新包。", version),
+                Some("关闭"),
             ),
-            UpdateCheck::Error(err) => {
-                logging::warn(format!("检查更新失败：{}", err));
-                (
-                    IconName::CircleX,
-                    "检查更新失败",
-                    err.clone(),
-                    Some("关闭"),
-                )
+            UpdateCheck::Error(err) => (
+                IconName::CircleX,
+                "检查更新失败",
+                err.clone(),
+                Some("关闭"),
+            ),
+        };
+
+        let body = if let Some(progress) = &self.download_progress {
+            let done = progress.done.load(Ordering::Relaxed);
+            let total = progress.total.load(Ordering::Relaxed);
+            if total > 0 {
+                format!("正在下载更新包… {:.0}%", done as f32 / total as f32 * 100.0)
+            } else {
+                format!("正在下载更新包… {}", human_size(done))
             }
+        } else if let Some(path) = &self.downloaded_path {
+            format!("更新包已保存：\n{}", path.display())
+        } else {
+            default_body
         };
-        let download_url = match check {
-            UpdateCheck::Available { url, .. } => Some(url.clone()),
-            _ => None,
-        };
+
+        let can_download = matches!(check, UpdateCheck::Available { .. })
+            && self.download_progress.is_none();
+        let downloaded_path = self.downloaded_path.clone();
 
         div()
             .absolute()
@@ -1966,7 +2111,7 @@ impl TreeszApp {
                 hsl(220.0, 0.12, 0.82, 0.45)
             })
             .on_click(cx.listener(|this, _, _, cx| {
-                this.update_check = None;
+                this.update_modal = false;
                 cx.notify();
             }))
             .child(
@@ -1996,20 +2141,40 @@ impl TreeszApp {
                             .flex()
                             .justify_end()
                             .gap_2()
-                            .when_some(action_label, |this, label| {
+                            .when(can_download, |this| {
+                                this.child(
+                                    Button::new("download-update")
+                                        .primary()
+                                        .icon(IconName::ArrowDown)
+                                        .child(if self.downloaded_path.is_some() {
+                                            "重新下载"
+                                        } else {
+                                            "下载更新"
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.download_update(cx);
+                                        })),
+                                )
+                            })
+                            .when_some(downloaded_path, |this, path| {
+                                this.child(
+                                    Button::new("reveal-update")
+                                        .ghost()
+                                        .child("打开文件夹")
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            reveal_download(&path);
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .when_some(close_label, |this, label| {
                                 this.child(
                                     Button::new("update-check-ok")
-                                        .primary()
+                                        .ghost()
                                         .child(label)
-                                        .on_click(cx.listener({
-                                            let url = download_url.clone();
-                                            move |this, _, _, cx| {
-                                                if let Some(url) = &url {
-                                                    cx.open_url(url);
-                                                }
-                                                this.update_check = None;
-                                                cx.notify();
-                                            }
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.update_modal = false;
+                                            cx.notify();
                                         })),
                                 )
                             }),
@@ -2252,13 +2417,43 @@ impl TreeszApp {
                         menu
                     })
             })
-            .child(
-                Button::new("check-update")
-                    .ghost()
-                    .icon(IconName::RefreshCw)
-                    .tooltip("检查更新")
-                    .on_click(cx.listener(|this, _, _, cx| this.check_update(cx))),
-            )
+            .child({
+                let (icon, label, tooltip, highlight) = match self.update_check.as_ref() {
+                    Some(UpdateCheck::Checking) => (
+                        IconName::RefreshCw,
+                        "检查中…".to_string(),
+                        "正在检查更新…".to_string(),
+                        false,
+                    ),
+                    Some(UpdateCheck::UpToDate) => (
+                        IconName::CircleCheck,
+                        "已是最新".to_string(),
+                        "已是最新版本，点击重新检查".to_string(),
+                        false,
+                    ),
+                    Some(UpdateCheck::Available { version, .. }) => (
+                        IconName::ArrowUp,
+                        format!("新版本 v{}", version),
+                        format!("发现新版本 v{}，点击查看", version),
+                        true,
+                    ),
+                    Some(UpdateCheck::Error(err)) => (
+                        IconName::CircleX,
+                        "检查失败".to_string(),
+                        format!("检查更新失败：{}", err),
+                        false,
+                    ),
+                    None => (
+                        IconName::RefreshCw,
+                        "检查更新".to_string(),
+                        "检查更新".to_string(),
+                        false,
+                    ),
+                };
+                let mut button = Button::new("check-update").icon(icon).child(label).tooltip(tooltip);
+                button = if highlight { button.primary() } else { button.ghost() };
+                button.on_click(cx.listener(|this, _, _, cx| this.check_update(true, cx)))
+            })
             .child(div().flex_1().window_control_area(WindowControlArea::Drag))
             .child(
                 div().w(px(160.)).child(
@@ -2291,6 +2486,24 @@ impl TreeszApp {
                         cx.notify();
                     })),
             )
+            .when_some(self.update_check.as_ref(), |this, check| match check {
+                UpdateCheck::Available { version, .. } => this.child(
+                    Button::new("update-badge")
+                        .primary()
+                        .icon(IconName::ArrowUp)
+                        .child(format!("新版本 v{}", version))
+                        .tooltip("发现新版本，点击查看并下载")
+                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.update_modal = true;
+                            cx.notify();
+                        })),
+                ),
+                _ => this,
+            })
             .child(control("win-min", IconName::WindowMinimize, WindowControlArea::Min, 220.0))
             .child(control(
                 "win-max",
@@ -3369,13 +3582,95 @@ fn is_dark_theme() -> bool {
     DARK_MODE.load(Ordering::Relaxed)
 }
 
+/// Downloads folder used by the in-app updater, with a safe fallback.
+fn download_dir() -> PathBuf {
+    let base = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+    let downloads = base.join("Downloads");
+    if std::fs::create_dir_all(&downloads).is_ok() {
+        downloads
+    } else {
+        base
+    }
+}
+
+/// Fetch a release zip into Downloads, reporting byte progress via `progress`.
+/// Writes to a `.part` file first so a failed download never looks complete.
+fn download_release_to_disk(
+    version: &str,
+    url: &str,
+    progress: &DownloadProgress,
+) -> Result<PathBuf, String> {
+    let client = reqwest::blocking::Client::builder()
+        .user_agent(concat!("treesz/", env!("CARGO_PKG_VERSION")))
+        .timeout(Duration::from_secs(300))
+        .build()
+        .map_err(|err| format!("无法创建下载客户端：{}", err))?;
+    let mut response = client
+        .get(url)
+        .send()
+        .map_err(|err| format!("下载失败：{}", err))?;
+    if !response.status().is_success() {
+        return Err(format!("下载失败：HTTP {}", response.status()));
+    }
+    progress
+        .total
+        .store(response.content_length().unwrap_or(0), Ordering::Relaxed);
+
+    let dir = download_dir();
+    let dest = dir.join(format!("treesz-v{}-windows-x64.zip", version));
+    let temp = dir.join(format!("treesz-v{}-windows-x64.zip.part", version));
+    let mut file = std::fs::File::create(&temp)
+        .map_err(|err| format!("无法创建下载文件：{}", err))?;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = response
+            .read(&mut buffer)
+            .map_err(|err| format!("下载中断：{}", err))?;
+        if read == 0 {
+            break;
+        }
+        file.write_all(&buffer[..read])
+            .map_err(|err| format!("写入下载文件失败：{}", err))?;
+        progress.done.fetch_add(read as u64, Ordering::Relaxed);
+    }
+    file.flush().map_err(|err| format!("写入下载文件失败：{}", err))?;
+    drop(file);
+    if dest.exists() {
+        let _ = std::fs::remove_file(&dest);
+    }
+    std::fs::rename(&temp, &dest).map_err(|err| format!("保存下载文件失败：{}", err))?;
+    Ok(dest)
+}
+
+/// Open the folder containing a downloaded update package.
+fn reveal_download(path: &Path) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("explorer").arg(path).spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+    }
+}
+
 /// GitHub Releases API fields we care about.
+#[derive(serde::Deserialize)]
+struct GithubAsset {
+    name: String,
+    browser_download_url: String,
+}
+
 #[derive(serde::Deserialize)]
 struct GithubRelease {
     tag_name: String,
-    html_url: String,
     draft: bool,
     prerelease: bool,
+    #[serde(default)]
+    assets: Vec<GithubAsset>,
 }
 
 /// Compare two `vX.Y.Z`-style versions numerically. Returns true when
@@ -3432,9 +3727,16 @@ fn check_latest_release(current: &str) -> UpdateCheck {
         return UpdateCheck::UpToDate;
     }
     if version_is_newer(&release.tag_name, current) {
+        let download_url = release
+            .assets
+            .iter()
+            .find(|asset| asset.name.contains("windows-x64.zip"))
+            .or_else(|| release.assets.iter().find(|asset| asset.name.ends_with(".zip")))
+            .map(|asset| asset.browser_download_url.clone())
+            .unwrap_or_default();
         UpdateCheck::Available {
             version: release.tag_name.trim_start_matches('v').to_string(),
-            url: release.html_url,
+            download_url,
         }
     } else {
         UpdateCheck::UpToDate
