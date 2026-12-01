@@ -228,6 +228,14 @@ struct TileHint {
     rect: (f32, f32, f32, f32),
 }
 
+/// Outcome of checking GitHub Releases for a newer version.
+enum UpdateCheck {
+    Checking,
+    UpToDate,
+    Available { version: String, url: String },
+    Error(String),
+}
+
 #[derive(Clone)]
 enum AnalysisData {
     Tree(Vec<Row>),
@@ -303,6 +311,11 @@ struct TreeszApp {
     show_chart: bool,
     /// Path shown by the lightweight "properties" popup, if any.
     properties_path: Option<PathBuf>,
+    /// Validation error shown as a modal card when a scan cannot start.
+    scan_error: Option<String>,
+    /// Result of a GitHub Releases update check, shown as a modal card.
+    update_check: Option<UpdateCheck>,
+    update_task: Option<Task<()>>,
     /// Tile currently under the cursor, when its label does not fit.
     hover_tile: Option<TileHint>,
     toast: Option<String>,
@@ -417,6 +430,9 @@ impl TreeszApp {
             show_list: config.show_list,
             show_chart: config.show_chart,
             properties_path: None,
+            scan_error: None,
+            update_check: None,
+            update_task: None,
             hover_tile: None,
             toast: None,
             scan_task: None,
@@ -656,12 +672,30 @@ impl TreeszApp {
 
     /// Start a fresh scan of `text`.
     fn scan(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        let path = PathBuf::from(text.trim());
-        if !path.is_dir() {
-            self.toast = Some(format!("路径无效或不是文件夹：{}", path.display()));
+        let raw = text.trim();
+        let path = PathBuf::from(raw);
+
+        // Validate before touching the current view so a typo in the path box
+        // never wipes a scan the user already has on screen.
+        let invalid = if raw.is_empty() {
+            Some("请输入要扫描的目录路径。".to_string())
+        } else if !path.exists() {
+            Some(format!("目录不存在：{}", path.display()))
+        } else if !path.is_dir() {
+            Some(format!("这不是文件夹，而是一个文件：{}", path.display()))
+        } else if let Err(err) = std::fs::read_dir(&path) {
+            // `exists()` can still succeed on a directory we cannot enumerate
+            // (e.g. protected system folders), so probe readability here.
+            Some(format!("无法读取该目录（{}）：{}", err, path.display()))
+        } else {
+            None
+        };
+        if let Some(message) = invalid {
+            self.scan_error = Some(message);
             cx.notify();
             return;
         }
+        self.scan_error = None;
 
         self.config.last_path = Some(path.clone());
         self.config.save();
@@ -776,6 +810,25 @@ impl TreeszApp {
         self.scan_handle = None;
         self.scanning = false;
         cx.notify();
+    }
+
+    /// Query the latest GitHub Release and tell the user whether a newer
+    /// version exists. The network call runs off the UI thread.
+    fn check_update(&mut self, cx: &mut Context<Self>) {
+        self.update_check = Some(UpdateCheck::Checking);
+        cx.notify();
+
+        self.update_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async {
+                    check_latest_release(env!("CARGO_PKG_VERSION"))
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.update_check = Some(result);
+                cx.notify();
+            });
+        }));
     }
 
     fn pick_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1585,6 +1638,12 @@ impl Render for TreeszApp {
             .when_some(self.properties_path.clone(), |this, path| {
                 this.child(self.render_properties(&path, cx))
             })
+            .when_some(self.scan_error.clone(), |this, message| {
+                this.child(self.render_scan_error(&message, cx))
+            })
+            .when_some(self.update_check.as_ref(), |this, check| {
+                this.child(self.render_update_check(check, cx))
+            })
     }
 }
 
@@ -1776,6 +1835,173 @@ impl TreeszApp {
             )
     }
 
+    /// Modal card telling the user why a scan could not be started.
+    fn render_scan_error(&self, message: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .absolute()
+            .inset_0()
+            .id("scan-error-backdrop")
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(if is_dark_theme() {
+                hsl(220.0, 0.08, 0.05, 0.65)
+            } else {
+                hsl(220.0, 0.12, 0.82, 0.45)
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.scan_error = None;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .id("scan-error-card")
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                    .w(px(420.))
+                    .rounded_md()
+                    .border_1()
+                    .border_color(line())
+                    .bg(panel_bg())
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Icon::new(IconName::CircleX)
+                                    .text_color(hsl(4.0, 0.72, 0.55, 1.0)),
+                            )
+                            .child(
+                                div()
+                                    .font_medium()
+                                    .text_color(ink())
+                                    .child("无法开始扫描"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_color(ink_soft())
+                            .child(message.to_string()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .child(
+                                Button::new("scan-error-ok")
+                                    .primary()
+                                    .child("知道了")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.scan_error = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+    }
+
+    /// Modal card for the "check for updates" action.
+    fn render_update_check(&self, check: &UpdateCheck, cx: &mut Context<Self>) -> impl IntoElement {
+        let (icon, title, body, action_label) = match check {
+            UpdateCheck::Checking => (
+                IconName::RefreshCw,
+                "检查更新",
+                "正在查询 GitHub Releases…".to_string(),
+                None,
+            ),
+            UpdateCheck::UpToDate => (
+                IconName::CircleCheck,
+                "已是最新版本",
+                format!("当前版本 v{}，没有可用的更新。", env!("CARGO_PKG_VERSION")),
+                Some("关闭"),
+            ),
+            UpdateCheck::Available { version, url: _ } => (
+                IconName::ArrowUp,
+                "发现新版本",
+                format!("新版本 v{} 已发布，可前往下载页面获取。", version),
+                Some("前往下载"),
+            ),
+            UpdateCheck::Error(err) => (
+                IconName::CircleX,
+                "检查更新失败",
+                err.clone(),
+                Some("关闭"),
+            ),
+        };
+        let download_url = match check {
+            UpdateCheck::Available { url, .. } => Some(url.clone()),
+            _ => None,
+        };
+
+        div()
+            .absolute()
+            .inset_0()
+            .id("update-check-backdrop")
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(if is_dark_theme() {
+                hsl(220.0, 0.08, 0.05, 0.65)
+            } else {
+                hsl(220.0, 0.12, 0.82, 0.45)
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.update_check = None;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .id("update-check-card")
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                    .w(px(420.))
+                    .rounded_md()
+                    .border_1()
+                    .border_color(line())
+                    .bg(panel_bg())
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(Icon::new(icon).text_color(accent()))
+                            .child(div().font_medium().text_color(ink()).child(title)),
+                    )
+                    .child(div().min_w_0().text_color(ink_soft()).child(body))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .when_some(action_label, |this, label| {
+                                this.child(
+                                    Button::new("update-check-ok")
+                                        .primary()
+                                        .child(label)
+                                        .on_click(cx.listener({
+                                            let url = download_url.clone();
+                                            move |this, _, _, cx| {
+                                                if let Some(url) = &url {
+                                                    cx.open_url(url);
+                                                }
+                                                this.update_check = None;
+                                                cx.notify();
+                                            }
+                                        })),
+                                )
+                            }),
+                    ),
+            )
+    }
+
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         // Theme-aware hover/active colors. GPUI's `active()` is the pressed
         // state, so the three window buttons now behave like every other
@@ -1875,14 +2101,8 @@ impl TreeszApp {
                     GlobalState::suppress_text_selection(cx);
                     #[cfg(windows)]
                     {
-                        // 最大化状态下拖动会先还原窗口；把结果同步回应用，
-                        // 否则标题栏的最大化/还原图标会停在旧状态，退出时还会把
-                        // “最大化”写回配置，下次启动又变成最大化。
-                        if start_titlebar_drag(window) {
-                            this.config.window_maximized = false;
-                            this.config.save();
-                            cx.notify();
-                        }
+                        let _ = this;
+                        start_titlebar_drag(window);
                     }
                     #[cfg(not(windows))]
                     {
@@ -2017,6 +2237,13 @@ impl TreeszApp {
                         menu
                     })
             })
+            .child(
+                Button::new("check-update")
+                    .ghost()
+                    .icon(IconName::RefreshCw)
+                    .tooltip("检查更新")
+                    .on_click(cx.listener(|this, _, _, cx| this.check_update(cx))),
+            )
             .child(div().flex_1().window_control_area(WindowControlArea::Drag))
             .child(
                 div().w(px(160.)).child(
@@ -3127,6 +3354,78 @@ fn is_dark_theme() -> bool {
     DARK_MODE.load(Ordering::Relaxed)
 }
 
+/// GitHub Releases API fields we care about.
+#[derive(serde::Deserialize)]
+struct GithubRelease {
+    tag_name: String,
+    html_url: String,
+    draft: bool,
+    prerelease: bool,
+}
+
+/// Compare two `vX.Y.Z`-style versions numerically. Returns true when
+/// `latest` is newer than `current`.
+fn version_is_newer(latest: &str, current: &str) -> bool {
+    let parse = |s: &str| -> Vec<u64> {
+        s.trim()
+            .trim_start_matches(['v', 'V'])
+            .split('.')
+            .map(|part| part.parse::<u64>().unwrap_or(0))
+            .collect()
+    };
+    let latest = parse(latest);
+    let current = parse(current);
+    for i in 0..latest.len().max(current.len()) {
+        let a = *latest.get(i).unwrap_or(&0);
+        let b = *current.get(i).unwrap_or(&0);
+        if a != b {
+            return a > b;
+        }
+    }
+    false
+}
+
+/// Fetch the latest stable release from GitHub and compare with the running
+/// version. Runs on a background thread (blocking HTTP) so the UI never stalls.
+fn check_latest_release(current: &str) -> UpdateCheck {
+    const API: &str = "https://api.github.com/repos/qalon/treesz/releases/latest";
+    let client = match reqwest::blocking::Client::builder()
+        .user_agent(concat!("treesz/", env!("CARGO_PKG_VERSION")))
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+    {
+        Ok(client) => client,
+        Err(err) => return UpdateCheck::Error(format!("无法创建网络客户端：{}", err)),
+    };
+
+    let response = match client.get(API).send() {
+        Ok(response) => response,
+        Err(err) => return UpdateCheck::Error(format!("网络请求失败：{}", err)),
+    };
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        // No published release yet — the repo exists but nothing to update to.
+        return UpdateCheck::UpToDate;
+    }
+    if !response.status().is_success() {
+        return UpdateCheck::Error(format!("GitHub 返回状态 {}；稍后再试（API 限流？）", response.status()));
+    }
+    let release: GithubRelease = match response.json() {
+        Ok(release) => release,
+        Err(err) => return UpdateCheck::Error(format!("解析发布信息失败：{}", err)),
+    };
+    if release.draft || release.prerelease {
+        return UpdateCheck::UpToDate;
+    }
+    if version_is_newer(&release.tag_name, current) {
+        UpdateCheck::Available {
+            version: release.tag_name.trim_start_matches('v').to_string(),
+            url: release.html_url,
+        }
+    } else {
+        UpdateCheck::UpToDate
+    }
+}
+
 fn accent() -> Hsla {
     if is_dark_theme() {
         hsl(248.0, 0.80, 0.72, 1.0)
@@ -3274,13 +3573,14 @@ fn toggle_window_zoom(window: &mut Window) {
     window.zoom_window();
 }
 
-/// Begin a Win32 titlebar drag. Returns true when the window had to be restored
-/// from the maximized state, so the caller can persist the new state.
+/// Begin a Win32 titlebar drag.
 ///
-/// GPUI only issues SW_MAXIMIZE in `zoom_window()`, so the drag loop manages the
-/// restore itself and keeps the window under the cursor.
+/// A plain click must NOT change the window state: restoring a maximized
+/// window is deferred until the cursor actually moves, so clicking the
+/// titlebar no longer un-maximizes it. The maximized state is synced back to
+/// the app automatically by `observe_window_bounds` when the restore happens.
 #[cfg(windows)]
-fn start_titlebar_drag(window: &mut Window) -> bool {
+fn start_titlebar_drag(window: &mut Window) {
     use win32::*;
 
     // Ignore repeated mouse-downs while a drag thread is already polling.
@@ -3288,62 +3588,25 @@ fn start_titlebar_drag(window: &mut Window) -> bool {
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
         .is_err()
     {
-        return false;
+        return;
     }
     let Some(hwnd) = window_hwnd(window) else {
         DRAGGING.store(false, Ordering::Release);
-        return false;
+        return;
     };
 
     unsafe {
         let mut cursor = Point { x: 0, y: 0 };
         if GetCursorPos(&mut cursor) == 0 {
             DRAGGING.store(false, Ordering::Release);
-            return false;
-        }
-        let mut rect = Rect {
-            left: 0,
-            top: 0,
-            right: 0,
-            bottom: 0,
-        };
-        if GetWindowRect(hwnd, &mut rect) == 0 {
-            DRAGGING.store(false, Ordering::Release);
-            return false;
-        }
-        let old_rect = rect;
-        // A maximized window must be restored before SetWindowPos; otherwise
-        // Windows keeps the maximized style and zoom/maximize stops working.
-        let was_maximized = IsZoomed(hwnd) != 0;
-        if was_maximized {
-            ShowWindow(hwnd, SW_RESTORE);
-            if GetWindowRect(hwnd, &mut rect) == 0 {
-                DRAGGING.store(false, Ordering::Release);
-                return false;
-            }
+            return;
         }
         let start_cursor = (cursor.x, cursor.y);
-        let mut start_window = (rect.left, rect.top);
-        if was_maximized {
-            // Keep the cursor at the same relative point inside the restored
-            // window instead of letting the window jump to the screen corner.
-            let rel_x = (cursor.x - old_rect.left).clamp(0, rect.right - rect.left);
-            let rel_y = (cursor.y - old_rect.top).clamp(0, rect.bottom - rect.top);
-            start_window = (cursor.x - rel_x, cursor.y - rel_y);
-            SetWindowPos(
-                hwnd,
-                std::ptr::null_mut(),
-                start_window.0,
-                start_window.1,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-        }
-
         let hwnd_value = hwnd as isize;
         std::thread::spawn(move || {
             let hwnd = hwnd_value as *mut std::ffi::c_void;
+            let mut start_window = (0, 0);
+            let mut restored = false;
             loop {
                 Sleep(8);
                 // 最高位为 1 表示按键当前被按下。
@@ -3359,6 +3622,37 @@ fn start_titlebar_drag(window: &mut Window) -> bool {
                 if dx == 0 && dy == 0 {
                     continue;
                 }
+
+                if !restored {
+                    // First real movement: now (and only now) restore a
+                    // maximized window and anchor its restored position under
+                    // the cursor, preserving the click point on the titlebar.
+                    restored = true;
+                    let mut rect = Rect {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    };
+                    if GetWindowRect(hwnd, &mut rect) == 0 {
+                        break;
+                    }
+                    if IsZoomed(hwnd) != 0 {
+                        let old_rect = rect;
+                        ShowWindow(hwnd, SW_RESTORE);
+                        if GetWindowRect(hwnd, &mut rect) == 0 {
+                            break;
+                        }
+                        let rel_x = (start_cursor.0 - old_rect.left)
+                            .clamp(0, rect.right - rect.left);
+                        let rel_y = (start_cursor.1 - old_rect.top)
+                            .clamp(0, rect.bottom - rect.top);
+                        start_window = (start_cursor.0 - rel_x, start_cursor.1 - rel_y);
+                    } else {
+                        start_window = (rect.left, rect.top);
+                    }
+                }
+
                 SetWindowPos(
                     hwnd,
                     std::ptr::null_mut(),
@@ -3371,8 +3665,6 @@ fn start_titlebar_drag(window: &mut Window) -> bool {
             }
             DRAGGING.store(false, Ordering::Release);
         });
-
-        was_maximized
     }
 }
 

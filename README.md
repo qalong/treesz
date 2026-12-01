@@ -12,6 +12,8 @@
 - 鼠标前进 / 后退侧键沿历史快速导航文件夹（返回上次选中的目录）
 - 文件行与 Treemap 色块支持右键菜单（打开、定位、复制路径、属性）
 - 主题切换：跟随系统 / 深色 / 浅色，设置自动保存
+- 标题栏「检查更新」按钮，通过 GitHub Releases 查询新版本
+- 扫描前校验目录路径（不存在 / 非文件夹 / 无权限都会明确提示）
 - Treemap 配色：默认「越大越深」，可一键切回原有冷色渐变
 - 暗黑科技风配色、自绘标题栏、无红色系视觉干扰
 
@@ -143,6 +145,14 @@ cargo test
 ```
 
 目前包含 scanner、treemap、analysis、config 等模块的单元测试，覆盖聚合大小、取消扫描、Treemap 覆盖与无重叠、Top N、筛选、分布聚合、CSV 转义和配置解析。扫描本机真实目录的性能探测测试默认 `#[ignore]`，需要时用 `cargo test perf_probe -- --ignored --nocapture` 运行。
+
+---
+
+## 发布与自动更新
+
+`.github/workflows/release.yml` 定义了自动发布流程：推送 `v*` 标签（例如 `git tag v0.2.0 && git push origin v0.2.0`）或在 Actions 页面手动触发时，工作流会在 Windows 环境编译 release 版本、校验 PE 子系统为 GUI（无控制台），并将便携版 `treesz-<版本>-windows-x64.zip` 附加到 GitHub Release。
+
+应用标题栏的「检查更新」按钮通过 GitHub Releases API 查询最新正式版，与当前版本（`Cargo.toml` 的 `version`）比较；发现新版本时提示并可直接打开发布页。这为后续实现应用内一键下载更新提供了基础。
 
 ---
 

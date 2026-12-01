@@ -1,0 +1,58 @@
+name: Release
+
+# Build a Windows installer-free portable exe and attach it to a GitHub
+# Release. Pushing a `v*` tag (e.g. v0.2.0) publishes a new release, which is
+# the foundation for a future in-app auto-updater that checks the latest
+# release via the GitHub API.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release
+        run: cargo build --release
+
+      - name: Verify PE subsystem (GUI, no console)
+        shell: pwsh
+        run: |
+          $bytes = [System.IO.File]::ReadAllBytes("target\release\treesz.exe")
+          $pe = [BitConverter]::ToInt32($bytes, 0x3c)
+          $subsystem = [BitConverter]::ToUInt16($bytes, $pe + 4 + 20 + 68)
+          Write-Host "PE subsystem: $subsystem (2 = Windows GUI)"
+          if ($subsystem -ne 2) { throw "Unexpected subsystem" }
+
+      - name: Package portable zip
+        shell: pwsh
+        run: |
+          $version = "${{ github.ref_name }}"
+          if ($version -notlike "v*") { $version = "dev" }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\release\treesz.exe dist\treesz.exe
+          Copy-Item README.md dist\README.md
+          Compress-Archive -Path dist\* -DestinationPath "treesz-$version-windows-x64.zip"
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: treesz-*-windows-x64.zip
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
