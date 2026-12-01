@@ -1,5 +1,6 @@
 /target/
 .workbuddy/
+/local/
 *.log
 .DS_Store
 Thumbs.db
