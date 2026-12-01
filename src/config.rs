@@ -110,6 +110,12 @@ pub struct Config {
     pub col_ratio: f32,
     pub col_count: f32,
     pub col_date: f32,
+    pub col_type: f32,
+    pub col_created: f32,
+    pub col_accessed: f32,
+    /// Bit mask of visible columns (bit = `ColumnId as u32`). The name column
+    /// is always drawn and therefore has no bit.
+    pub col_visible: u32,
     /// Last window placement; `window_maximized` records the zoom state.
     pub window_x: f32,
     pub window_y: f32,
@@ -130,6 +136,10 @@ impl Default for Config {
             col_ratio: 120.0,
             col_count: 72.0,
             col_date: 120.0,
+            col_type: 80.0,
+            col_created: 120.0,
+            col_accessed: 120.0,
+            col_visible: 0x7f,
             window_x: 80.0,
             window_y: 60.0,
             window_w: 1440.0,
@@ -145,6 +155,12 @@ fn parse_f32(value: &str, fallback: f32, min: f32, max: f32) -> f32 {
         .parse::<f32>()
         .map(|v| v.clamp(min, max))
         .unwrap_or(fallback)
+}
+
+/// Column visibility is stored as a bit mask; always keep at least one column.
+fn parse_columns(value: &str, fallback: u32) -> u32 {
+    let mask = value.trim().parse::<u32>().unwrap_or(fallback).min(0x7f);
+    if mask == 0 { fallback } else { mask }
 }
 
 impl Config {
@@ -185,6 +201,12 @@ impl Config {
                 "col_ratio" => config.col_ratio = parse_f32(value, 120.0, 70.0, 260.0),
                 "col_count" => config.col_count = parse_f32(value, 72.0, 50.0, 180.0),
                 "col_date" => config.col_date = parse_f32(value, 120.0, 70.0, 240.0),
+                "col_type" => config.col_type = parse_f32(value, 80.0, 50.0, 200.0),
+                "col_created" => config.col_created = parse_f32(value, 120.0, 70.0, 240.0),
+                "col_accessed" => config.col_accessed = parse_f32(value, 120.0, 70.0, 240.0),
+                "columns" => {
+                    config.col_visible = parse_columns(value, Self::default().col_visible);
+                }
                 "window_x" => config.window_x = parse_f32(value, 80.0, -3000.0, 3000.0),
                 "window_y" => config.window_y = parse_f32(value, 60.0, -3000.0, 3000.0),
                 "window_w" => config.window_w = parse_f32(value, 1440.0, 640.0, 5000.0),
@@ -220,6 +242,10 @@ impl Config {
         text.push_str(&format!("col_ratio={:.0}\n", self.col_ratio));
         text.push_str(&format!("col_count={:.0}\n", self.col_count));
         text.push_str(&format!("col_date={:.0}\n", self.col_date));
+        text.push_str(&format!("col_type={:.0}\n", self.col_type));
+        text.push_str(&format!("col_created={:.0}\n", self.col_created));
+        text.push_str(&format!("col_accessed={:.0}\n", self.col_accessed));
+        text.push_str(&format!("columns={}\n", self.col_visible));
         text.push_str(&format!("window_x={:.0}\n", self.window_x));
         text.push_str(&format!("window_y={:.0}\n", self.window_y));
         text.push_str(&format!("window_w={:.0}\n", self.window_w));
@@ -252,5 +278,13 @@ mod tests {
     fn clamps_column_widths() {
         assert_eq!(parse_f32("999", 104.0, 60.0, 260.0), 260.0);
         assert_eq!(parse_f32("abc", 120.0, 70.0, 260.0), 120.0);
+    }
+
+    #[test]
+    fn parses_column_visibility_mask() {
+        assert_eq!(parse_columns("5", 0x7f), 5);
+        assert_eq!(parse_columns("999", 0x7f), 0x7f);
+        assert_eq!(parse_columns("0", 0x7f), 0x7f);
+        assert_eq!(parse_columns("x", 0x7f), 0x7f);
     }
 }

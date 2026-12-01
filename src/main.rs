@@ -86,12 +86,18 @@ enum DistMode {
     Age,
 }
 
+/// Columns of the analysis tables. The discriminant doubles as the bit in
+/// `Config::col_visible`, so existing bits stay valid when new columns are
+/// appended.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ColumnId {
     Size,
     Ratio,
     Count,
     Date,
+    Type,
+    Created,
+    Accessed,
 }
 
 impl ColumnId {
@@ -101,7 +107,34 @@ impl ColumnId {
             ColumnId::Ratio => 70.0..260.0,
             ColumnId::Count => 50.0..180.0,
             ColumnId::Date => 70.0..240.0,
+            ColumnId::Type => 50.0..200.0,
+            ColumnId::Created => 70.0..240.0,
+            ColumnId::Accessed => 70.0..240.0,
         }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            ColumnId::Size => "大小",
+            ColumnId::Ratio => "占比",
+            ColumnId::Count => "文件数",
+            ColumnId::Date => "修改日期",
+            ColumnId::Type => "文件类型",
+            ColumnId::Created => "创建日期",
+            ColumnId::Accessed => "最后访问",
+        }
+    }
+
+    fn all() -> [ColumnId; 7] {
+        [
+            ColumnId::Size,
+            ColumnId::Ratio,
+            ColumnId::Count,
+            ColumnId::Date,
+            ColumnId::Type,
+            ColumnId::Created,
+            ColumnId::Accessed,
+        ]
     }
 }
 
@@ -134,6 +167,8 @@ const IDLE_DAY_STEPS: [u64; 5] = [30, 90, 180, 365, 730];
 static DARK_MODE: AtomicBool = AtomicBool::new(true);
 static THEME_CHOICE: AtomicU8 = AtomicU8::new(1); // ThemeChoice::Dark
 static PALETTE: AtomicU8 = AtomicU8::new(0); // TreemapPalette::Deep
+static COLUMN_VISIBILITY: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0x7f);
 
 #[derive(Clone)]
 struct Row {
@@ -142,6 +177,8 @@ struct Row {
     size: u64,
     files: u64,
     modified: Option<std::time::SystemTime>,
+    accessed: Option<std::time::SystemTime>,
+    created: Option<std::time::SystemTime>,
     is_dir: bool,
     depth: usize,
     expandable: bool,
@@ -328,6 +365,7 @@ impl TreeszApp {
 
         let theme_choice = config.theme;
         let palette = config.palette;
+        let col_visible = config.col_visible;
         let system_mode = ThemeMode::from(window.appearance());
         let mut this = Self {
             path_input,
@@ -379,6 +417,7 @@ impl TreeszApp {
         };
         this.apply_theme(cx);
         PALETTE.store(palette.to_code(), Ordering::Relaxed);
+        COLUMN_VISIBILITY.store(col_visible, Ordering::Relaxed);
         this
     }
 
@@ -425,12 +464,132 @@ impl TreeszApp {
             ColumnId::Ratio => &mut self.config.col_ratio,
             ColumnId::Count => &mut self.config.col_count,
             ColumnId::Date => &mut self.config.col_date,
+            ColumnId::Type => &mut self.config.col_type,
+            ColumnId::Created => &mut self.config.col_created,
+            ColumnId::Accessed => &mut self.config.col_accessed,
         };
         if (*previous - width).abs() < 0.5 {
             return;
         }
         *previous = width;
         self.config.save();
+    }
+
+    fn column_visible(&self, column: ColumnId) -> bool {
+        self.config.col_visible & (1u32 << column as u32) != 0
+    }
+
+    fn toggle_column(&mut self, bit: u32, cx: &mut Context<Self>) {
+        if bit == 0 || bit > (1 << ColumnId::all().len()) {
+            return;
+        }
+        self.config.col_visible ^= bit;
+        if self.config.col_visible == 0 {
+            self.config.col_visible = bit;
+        }
+        self.config.save();
+        COLUMN_VISIBILITY.store(self.config.col_visible, Ordering::Relaxed);
+        cx.notify();
+    }
+
+    /// Render a column plus its resize grip only when the column is enabled.
+    fn col_cells(&self, cells: Vec<(ColumnId, AnyElement)>) -> Vec<AnyElement> {
+        let mut out = Vec::with_capacity(cells.len() * 2);
+        for (column, cell) in cells {
+            if self.column_visible(column) {
+                out.push(cell);
+                out.push(
+                    div()
+                        .w(px(COL_GRIP))
+                        .flex_shrink_0()
+                        .into_any_element(),
+                );
+            }
+        }
+        out
+    }
+
+    /// Header version: each grip is a real drag handle for that column.
+    fn header_cells(
+        &self,
+        cells: Vec<(ColumnId, AnyElement)>,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mut out = Vec::with_capacity(cells.len() * 2);
+        for (column, cell) in cells {
+            if self.column_visible(column) {
+                out.push(cell);
+                out.push(self.col_grip(column, cx));
+            }
+        }
+        out
+    }
+
+    fn header_cell(&self, column: ColumnId, label: &'static str, right: bool) -> (ColumnId, AnyElement) {
+        let cell = div()
+            .w(px(self.col_width(column)))
+            .flex_shrink_0()
+            .when(right, |this| this.text_right().pr_3())
+            .when(!right, |this| this.px_3())
+            .child(label)
+            .into_any_element();
+        (column, cell)
+    }
+
+    fn text_cell(
+        &self,
+        column: ColumnId,
+        text: String,
+        right: bool,
+        medium: bool,
+        color: Hsla,
+    ) -> (ColumnId, AnyElement) {
+        let cell = div()
+            .w(px(self.col_width(column)))
+            .flex_shrink_0()
+            .truncate()
+            .when(right, |this| this.text_right().pr_3())
+            .when(!right, |this| this.px_3())
+            .when(medium, |this| this.font_medium())
+            .text_color(color)
+            .child(text)
+            .into_any_element();
+        (column, cell)
+    }
+
+    fn ratio_cell(&self, column: ColumnId, ratio: f64, tint: Hsla) -> (ColumnId, AnyElement) {
+        let cell = div()
+            .w(px(self.col_width(column)))
+            .flex_shrink_0()
+            .px_3()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .h(px(4.))
+                    .flex_1()
+                    .rounded_full()
+                    .bg(panel_alt())
+                    .child(
+                        div()
+                            .h_full()
+                            .w(relative((ratio / 100.0) as f32))
+                            .rounded_full()
+                            .bg(tint),
+                    ),
+            )
+            .child(
+                div()
+                    .w(px(46.))
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .text_right()
+                    .text_color(ink_soft())
+                    .child(format!("{:.1}%", ratio)),
+            )
+            .into_any_element();
+        (column, cell)
     }
 
     fn save_settings(&mut self) {
@@ -813,6 +972,8 @@ impl TreeszApp {
             size: node.size,
             files: node.files,
             modified: node.modified,
+            accessed: node.accessed,
+            created: node.created,
             is_dir: node.is_dir,
             depth,
             expandable: node.is_dir && !node.children.is_empty(),
@@ -830,6 +991,8 @@ impl TreeszApp {
             size: 0,
             files: 0,
             modified: None,
+            accessed: None,
+            created: None,
             is_dir: false,
             depth: 0,
             expandable: false,
@@ -838,6 +1001,18 @@ impl TreeszApp {
             failed: false,
             note: true,
         }
+    }
+}
+
+/// Compact value for the "文件类型" column. Directories get their own label;
+/// files use the upper-case extension, or 文件 when there is none.
+fn file_type_label(name: &str, is_dir: bool) -> String {
+    if is_dir {
+        return "文件夹".to_string();
+    }
+    match Path::new(name).extension().and_then(|ext| ext.to_str()) {
+        Some(ext) if !ext.is_empty() => ext.to_ascii_uppercase(),
+        _ => "文件".to_string(),
     }
 }
 
@@ -901,6 +1076,7 @@ fn collect_all<'a>(node: &'a FsNode, out: &mut Vec<&'a FsNode>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn csv_line(
     name: &str,
     path: &str,
@@ -909,9 +1085,10 @@ fn csv_line(
     ratio: f64,
     modified: Option<std::time::SystemTime>,
     accessed: Option<std::time::SystemTime>,
+    created: Option<std::time::SystemTime>,
 ) -> String {
     format!(
-        "{},{},{},{},{},{:.2},{},{}\n",
+        "{},{},{},{},{},{:.2},{},{},{}\n",
         csv_field(name),
         csv_field(path),
         csv_field(kind),
@@ -919,7 +1096,8 @@ fn csv_line(
         csv_field(&human_size(size)),
         ratio,
         csv_field(&short_date(modified)),
-        csv_field(&short_date(accessed))
+        csv_field(&short_date(accessed)),
+        csv_field(&short_date(created))
     )
 }
 
@@ -935,7 +1113,7 @@ fn build_csv(
     let total = root.map(|node| node.size).unwrap_or(0);
     match tab {
         PanelTab::Tree | PanelTab::TopFiles | PanelTab::OldFiles => {
-            out.push_str("名称,路径,类型,大小(字节),大小,占比(%),修改日期,访问日期\n");
+            out.push_str("名称,路径,类型,大小(字节),大小,占比(%),修改日期,访问日期,创建日期\n");
             let entries: Vec<FileEntry> = match tab {
                 PanelTab::TopFiles => root
                     .map(|node| top_files(node, top_n, total))
@@ -958,6 +1136,7 @@ fn build_csv(
                             percent(node.size, total),
                             node.modified,
                             node.accessed,
+                            node.created,
                         ));
                     }
                 }
@@ -971,6 +1150,7 @@ fn build_csv(
                         entry.ratio,
                         entry.modified,
                         entry.accessed,
+                        entry.created,
                     ));
                 }
             }
@@ -1052,6 +1232,28 @@ fn build_file_context_menu(
                 });
             }),
     )
+}
+
+/// Right-click menu on a table header: toggle individual data columns.
+fn build_column_menu(
+    menu: PopupMenu,
+    weak: WeakEntity<TreeszApp>,
+    columns: &[ColumnId],
+) -> PopupMenu {
+    let mut menu = menu;
+    for column in columns {
+        let bit = 1u32 << (*column as u32);
+        let checked = COLUMN_VISIBILITY.load(Ordering::Relaxed) & bit != 0;
+        let weak = weak.clone();
+        menu = menu.item(
+            PopupMenuItem::new(column.label())
+                .checked(checked)
+                .on_click(move |_, _, cx| {
+                    let _ = weak.update(cx, |this, cx| this.toggle_column(bit, cx));
+                }),
+        );
+    }
+    menu
 }
 
 /// Locate a node by walking path components instead of depth-first searching
@@ -1331,6 +1533,7 @@ impl TreeszApp {
         let dirs = node.map(|n| n.dirs).unwrap_or(0);
         let modified = node.and_then(|n| n.modified).or_else(|| std::fs::metadata(path).and_then(|m| m.modified()).ok());
         let accessed = node.and_then(|n| n.accessed).or_else(|| std::fs::symlink_metadata(path).and_then(|m| m.accessed()).ok());
+        let created = node.and_then(|n| n.created).or_else(|| std::fs::metadata(path).and_then(|m| m.created()).ok());
 
         let row = |label: &'static str, value: String| {
             div()
@@ -1392,6 +1595,7 @@ impl TreeszApp {
                         this.child(row("包含", format!("{} 个文件 · {} 个文件夹", human_count(files), human_count(dirs))))
                     })
                     .child(row("完整路径", path.to_string_lossy().into_owned()))
+                    .child(row("创建时间", short_date(created)))
                     .child(row("修改时间", short_date(modified)))
                     .child(row("访问时间", short_date(accessed)))
                     .child(
@@ -2048,6 +2252,9 @@ impl TreeszApp {
             ColumnId::Ratio => self.config.col_ratio,
             ColumnId::Count => self.config.col_count,
             ColumnId::Date => self.config.col_date,
+            ColumnId::Type => self.config.col_type,
+            ColumnId::Created => self.config.col_created,
+            ColumnId::Accessed => self.config.col_accessed,
         }
     }
 
@@ -2098,17 +2305,71 @@ impl TreeszApp {
             .into_any_element()
     }
 
+    /// Column header. Right-clicking it opens the per-table column picker.
     fn render_analysis_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let col = |label: &'static str, width: f32, right: bool| {
-            div()
-                .w(px(width))
-                .flex_shrink_0()
-                .when(right, |this| this.text_right().pr_3())
-                .when(!right, |this| this.px_3())
-                .child(label)
+        let all = ColumnId::all();
+        let file_cols = [
+            ColumnId::Size,
+            ColumnId::Ratio,
+            ColumnId::Date,
+            ColumnId::Type,
+            ColumnId::Created,
+            ColumnId::Accessed,
+        ];
+        let dist_cols = [ColumnId::Count, ColumnId::Size, ColumnId::Ratio];
+        let columns: Vec<ColumnId> = match self.panel_tab {
+            PanelTab::Tree => &all[..],
+            PanelTab::TopFiles | PanelTab::OldFiles => &file_cols[..],
+            PanelTab::Distribution => &dist_cols[..],
+        }
+        .to_vec();
+        let weak = cx.weak_entity();
+
+        let mut cells = Vec::new();
+        match self.panel_tab {
+            PanelTab::Tree => {
+                cells.push(self.header_cell(ColumnId::Size, "大小", true));
+                cells.push(self.header_cell(ColumnId::Ratio, "占比", false));
+                cells.push(self.header_cell(ColumnId::Count, "文件", true));
+                cells.push(self.header_cell(ColumnId::Date, "修改日期", true));
+                cells.push(self.header_cell(ColumnId::Type, "类型", false));
+                cells.push(self.header_cell(ColumnId::Created, "创建日期", true));
+                cells.push(self.header_cell(ColumnId::Accessed, "最后访问", true));
+            }
+            PanelTab::TopFiles | PanelTab::OldFiles => {
+                let date_label = if self.panel_tab == PanelTab::TopFiles {
+                    "修改日期"
+                } else {
+                    "闲置 / 日期"
+                };
+                cells.push(self.header_cell(ColumnId::Size, "大小", true));
+                cells.push(self.header_cell(ColumnId::Ratio, "占比", false));
+                cells.push(self.header_cell(ColumnId::Date, date_label, true));
+                cells.push(self.header_cell(ColumnId::Type, "类型", false));
+                cells.push(self.header_cell(ColumnId::Created, "创建日期", true));
+                cells.push(self.header_cell(ColumnId::Accessed, "最后访问", true));
+            }
+            PanelTab::Distribution => {
+                cells.push(self.header_cell(ColumnId::Count, "文件数", true));
+                cells.push(self.header_cell(ColumnId::Size, "占用", true));
+                cells.push(self.header_cell(ColumnId::Ratio, "占比", false));
+            }
+        }
+
+        let first = match self.panel_tab {
+            PanelTab::Tree => "名称",
+            PanelTab::TopFiles | PanelTab::OldFiles => "文件",
+            PanelTab::Distribution => {
+                if self.dist_mode == DistMode::Extension {
+                    "类型"
+                } else {
+                    "时间段"
+                }
+            }
         };
-        let grip_space = || div().w(px(COL_GRIP)).flex_shrink_0();
-        let header = div()
+
+        div()
+            .id("analysis-header")
             .flex()
             .items_center()
             .h(px(24.))
@@ -2116,53 +2377,13 @@ impl TreeszApp {
             .border_b_1()
             .border_color(line())
             .bg(shell_bg())
-            .text_color(ink_faint());
-
-        match self.panel_tab {
-            PanelTab::Tree => header
-                .child(div().flex_1().min_w_0().pl_3().child("名称"))
-                .child(col("大小", self.col_width(ColumnId::Size), true))
-                .child(self.col_grip(ColumnId::Size, cx))
-                .child(col("占比", self.col_width(ColumnId::Ratio), false))
-                .child(self.col_grip(ColumnId::Ratio, cx))
-                .child(col("文件", self.col_width(ColumnId::Count), true))
-                .child(self.col_grip(ColumnId::Count, cx))
-                .child(col("修改日期", self.col_width(ColumnId::Date), true))
-                .child(self.col_grip(ColumnId::Date, cx))
-                .into_any_element(),
-            PanelTab::TopFiles | PanelTab::OldFiles => header
-                .child(div().flex_1().min_w_0().pl_3().child("文件"))
-                .child(col("大小", self.col_width(ColumnId::Size), true))
-                .child(self.col_grip(ColumnId::Size, cx))
-                .child(col("占比", self.col_width(ColumnId::Ratio), false))
-                .child(self.col_grip(ColumnId::Ratio, cx))
-                .child(col(
-                    if self.panel_tab == PanelTab::TopFiles {
-                        "修改日期"
-                    } else {
-                        "闲置 / 日期"
-                    },
-                    self.col_width(ColumnId::Date),
-                    true,
-                ))
-                .child(self.col_grip(ColumnId::Date, cx))
-                .into_any_element(),
-            PanelTab::Distribution => header
-                .child(div().flex_1().min_w_0().pl_3().child(
-                    if self.dist_mode == DistMode::Extension {
-                        "类型"
-                    } else {
-                        "时间段"
-                    },
-                ))
-                .child(col("文件数", self.col_width(ColumnId::Count), true))
-                .child(self.col_grip(ColumnId::Count, cx))
-                .child(col("占用", self.col_width(ColumnId::Size), true))
-                .child(self.col_grip(ColumnId::Size, cx))
-                .child(col("占比", self.col_width(ColumnId::Ratio), false))
-                .child(grip_space())
-                .into_any_element(),
-        }
+            .text_color(ink_faint())
+            .context_menu(move |menu, _, _| {
+                build_column_menu(menu, weak.clone(), &columns)
+            })
+            .child(div().flex_1().min_w_0().pl_3().truncate().child(first))
+            .children(self.header_cells(cells, cx))
+            .into_any_element()
     }
 
     fn render_file_row(&self, entry: &FileEntry, index: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -2208,59 +2429,32 @@ impl TreeszApp {
                     .truncate()
                     .child(entry.name.clone()),
             )
-            .child(
-                div()
-                    .w(px(self.config.col_size))
-                    .flex_shrink_0()
-                    .pr_3()
-                    .text_right()
-                    .font_medium()
-                    .child(human_size(entry.size)),
-            )
-            .child(div().w(px(COL_GRIP)).flex_shrink_0())
-            .child(
-                div()
-                    .w(px(self.config.col_ratio))
-                    .flex_shrink_0()
-                    .px_3()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .h(px(4.))
-                            .flex_1()
-                            .rounded_full()
-                            .bg(panel_alt())
-                            .child(
-                                div()
-                                    .h_full()
-                                    .w(relative((entry.ratio / 100.0) as f32))
-                                    .rounded_full()
-                                    .bg(tint),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w(px(46.))
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .text_right()
-                            .text_color(ink_soft())
-                            .child(format!("{:.1}%", entry.ratio)),
-                    ),
-            )
-            .child(div().w(px(COL_GRIP)).flex_shrink_0())
-            .child(
-                div()
-                    .w(px(self.config.col_date))
-                    .flex_shrink_0()
-                    .pr_3()
-                    .text_right()
-                    .text_color(ink_faint())
-                    .child(trailing),
-            )
-            .child(div().w(px(COL_GRIP)).flex_shrink_0())
+            .children(self.col_cells(vec![
+                self.text_cell(ColumnId::Size, human_size(entry.size), true, true, ink()),
+                self.ratio_cell(ColumnId::Ratio, entry.ratio, tint),
+                self.text_cell(ColumnId::Date, trailing, true, false, ink_faint()),
+                self.text_cell(
+                    ColumnId::Type,
+                    file_type_label(&entry.name, false),
+                    false,
+                    false,
+                    ink_soft(),
+                ),
+                self.text_cell(
+                    ColumnId::Created,
+                    short_date(entry.created),
+                    true,
+                    false,
+                    ink_faint(),
+                ),
+                self.text_cell(
+                    ColumnId::Accessed,
+                    short_date(entry.accessed),
+                    true,
+                    false,
+                    ink_faint(),
+                ),
+            ]))
             .into_any_element()
     }
 
@@ -2295,59 +2489,23 @@ impl TreeszApp {
                     .truncate()
                     .child(format!(".{}", stat.ext)),
             )
-            .child(
-                div()
-                    .w(px(self.config.col_count))
-                    .flex_shrink_0()
-                    .pr_3()
-                    .text_right()
-                    .text_color(ink_soft())
-                    .child(human_count(stat.files)),
-            )
-            .child(div().w(px(COL_GRIP)).flex_shrink_0())
-            .child(
-                div()
-                    .w(px(self.config.col_size))
-                    .flex_shrink_0()
-                    .pr_3()
-                    .text_right()
-                    .font_medium()
-                    .child(human_size(stat.bytes)),
-            )
-            .child(div().w(px(COL_GRIP)).flex_shrink_0())
-            .child(
-                div()
-                    .w(px(self.config.col_ratio))
-                    .flex_shrink_0()
-                    .px_3()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .h(px(4.))
-                            .flex_1()
-                            .rounded_full()
-                            .bg(panel_alt())
-                            .child(
-                                div()
-                                    .h_full()
-                                    .w(relative((stat.ratio / 100.0) as f32))
-                                    .rounded_full()
-                                    .bg(tint),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w(px(46.))
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .text_right()
-                            .text_color(ink_soft())
-                            .child(format!("{:.1}%", stat.ratio)),
-                    ),
-            )
-            .child(div().w(px(COL_GRIP)).flex_shrink_0())
+            .children(self.col_cells(vec![
+                self.text_cell(
+                    ColumnId::Count,
+                    human_count(stat.files),
+                    true,
+                    false,
+                    ink_soft(),
+                ),
+                self.text_cell(
+                    ColumnId::Size,
+                    human_size(stat.bytes),
+                    true,
+                    true,
+                    ink(),
+                ),
+                self.ratio_cell(ColumnId::Ratio, stat.ratio, tint),
+            ]))
             .into_any_element()
     }
 
@@ -2376,59 +2534,23 @@ impl TreeszApp {
                     .truncate()
                     .child(bucket.label),
             )
-            .child(
-                div()
-                    .w(px(self.config.col_count))
-                    .flex_shrink_0()
-                    .pr_3()
-                    .text_right()
-                    .text_color(ink_soft())
-                    .child(human_count(bucket.files)),
-            )
-            .child(div().w(px(COL_GRIP)).flex_shrink_0())
-            .child(
-                div()
-                    .w(px(self.config.col_size))
-                    .flex_shrink_0()
-                    .pr_3()
-                    .text_right()
-                    .font_medium()
-                    .child(human_size(bucket.bytes)),
-            )
-            .child(div().w(px(COL_GRIP)).flex_shrink_0())
-            .child(
-                div()
-                    .w(px(self.config.col_ratio))
-                    .flex_shrink_0()
-                    .px_3()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .h(px(4.))
-                            .flex_1()
-                            .rounded_full()
-                            .bg(panel_alt())
-                            .child(
-                                div()
-                                    .h_full()
-                                    .w(relative((bucket.ratio / 100.0) as f32))
-                                    .rounded_full()
-                                    .bg(tint),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w(px(46.))
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .text_right()
-                            .text_color(ink_soft())
-                            .child(format!("{:.1}%", bucket.ratio)),
-                    ),
-            )
-            .child(div().w(px(COL_GRIP)).flex_shrink_0())
+            .children(self.col_cells(vec![
+                self.text_cell(
+                    ColumnId::Count,
+                    human_count(bucket.files),
+                    true,
+                    false,
+                    ink_soft(),
+                ),
+                self.text_cell(
+                    ColumnId::Size,
+                    human_size(bucket.bytes),
+                    true,
+                    true,
+                    ink(),
+                ),
+                self.ratio_cell(ColumnId::Ratio, bucket.ratio, tint),
+            ]))
             .into_any_element()
     }
 
@@ -2548,73 +2670,49 @@ impl TreeszApp {
                     .text_color(ink())
                     .child(row.name.clone()),
             )
-            .child(
-                div()
-                    .w(px(self.config.col_size))
-                    .flex_shrink_0()
-                    .pr_3()
-                    .text_right()
-                    .font_medium()
-                    .child(human_size(row.size)),
-            )
-            .child(div().w(px(COL_GRIP)).flex_shrink_0())
-            .child(
-                div()
-                    .w(px(self.config.col_ratio))
-                    .flex_shrink_0()
-                    .px_3()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .h(px(4.))
-                            .flex_1()
-                            .rounded_full()
-                            .bg(panel_alt())
-                            .child(
-                                div()
-                                    .h_full()
-                                    .w(relative((row.ratio / 100.0) as f32))
-                                    .rounded_full()
-                                    .bg(tint),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w(px(46.))
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .text_right()
-                            .text_color(ink_soft())
-                            .child(format!("{:.1}%", row.ratio)),
-                    ),
-            )
-            .child(div().w(px(COL_GRIP)).flex_shrink_0())
-            .child(
-                div()
-                    .w(px(self.config.col_count))
-                    .flex_shrink_0()
-                    .pr_3()
-                    .text_right()
-                    .text_color(ink_soft())
-                    .child(if row.is_dir {
+            .children(self.col_cells(vec![
+                self.text_cell(ColumnId::Size, human_size(row.size), true, true, ink()),
+                self.ratio_cell(ColumnId::Ratio, row.ratio, tint),
+                self.text_cell(
+                    ColumnId::Count,
+                    if row.is_dir {
                         human_count(row.files)
                     } else {
                         "—".to_string()
-                    }),
-            )
-            .child(div().w(px(COL_GRIP)).flex_shrink_0())
-            .child(
-                div()
-                    .w(px(self.config.col_date))
-                    .flex_shrink_0()
-                    .pr_3()
-                    .text_right()
-                    .text_color(ink_faint())
-                    .child(short_date(row.modified)),
-            )
-            .child(div().w(px(COL_GRIP)).flex_shrink_0())
+                    },
+                    true,
+                    false,
+                    ink_soft(),
+                ),
+                self.text_cell(
+                    ColumnId::Date,
+                    short_date(row.modified),
+                    true,
+                    false,
+                    ink_faint(),
+                ),
+                self.text_cell(
+                    ColumnId::Type,
+                    file_type_label(&row.name, row.is_dir),
+                    false,
+                    false,
+                    ink_soft(),
+                ),
+                self.text_cell(
+                    ColumnId::Created,
+                    short_date(row.created),
+                    true,
+                    false,
+                    ink_faint(),
+                ),
+                self.text_cell(
+                    ColumnId::Accessed,
+                    short_date(row.accessed),
+                    true,
+                    false,
+                    ink_faint(),
+                ),
+            ]))
             .into_any_element()
     }
 
@@ -3164,3 +3262,4 @@ fn main() {
             .expect("Failed to open window");
         });
 }
+

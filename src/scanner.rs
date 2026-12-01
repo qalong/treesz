@@ -15,6 +15,7 @@ pub struct FsNode {
     pub dirs: u64,
     pub modified: Option<SystemTime>,
     pub accessed: Option<SystemTime>,
+    pub created: Option<SystemTime>,
     pub is_dir: bool,
     pub children: Vec<FsNode>,
     pub failed: bool,
@@ -25,6 +26,7 @@ impl FsNode {
         path: &Path,
         modified: Option<SystemTime>,
         accessed: Option<SystemTime>,
+        created: Option<SystemTime>,
         failed: bool,
     ) -> Self {
         Self {
@@ -38,6 +40,7 @@ impl FsNode {
             dirs: 0,
             modified,
             accessed,
+            created,
             is_dir: true,
             children: Vec::new(),
             failed,
@@ -56,6 +59,7 @@ impl FsNode {
             dirs: 0,
             modified: metadata.modified().ok(),
             accessed: metadata.accessed().ok(),
+            created: metadata.created().ok(),
             is_dir: false,
             children: Vec::new(),
             failed: false,
@@ -152,7 +156,7 @@ pub fn scan(root: &Path, handle: &ScanHandle) -> FsNode {
 fn scan_dir(path: &Path, metadata: Option<Metadata>, handle: &ScanHandle) -> (FsNode, Counters) {
     let mut counters = Counters::default();
     if handle.is_cancelled() {
-        return (FsNode::dir(path, None, None, false), counters);
+        return (FsNode::dir(path, None, None, None, false), counters);
     }
 
     let metadata = match metadata {
@@ -162,7 +166,7 @@ fn scan_dir(path: &Path, metadata: Option<Metadata>, handle: &ScanHandle) -> (Fs
             Err(_) => {
                 counters.scanned = 1;
                 counters.errors = 1;
-                let mut node = FsNode::dir(path, None, None, true);
+                let mut node = FsNode::dir(path, None, None, None, true);
                 node.is_dir = false;
                 return (node, counters);
             }
@@ -170,6 +174,7 @@ fn scan_dir(path: &Path, metadata: Option<Metadata>, handle: &ScanHandle) -> (Fs
     };
     let modified = metadata.modified().ok();
     let accessed = metadata.accessed().ok();
+    let created = metadata.created().ok();
 
     if !metadata.is_dir() {
         counters.scanned = 1;
@@ -182,7 +187,10 @@ fn scan_dir(path: &Path, metadata: Option<Metadata>, handle: &ScanHandle) -> (Fs
         Err(_) => {
             counters.scanned = 1;
             counters.errors = 1;
-            return (FsNode::dir(path, modified, accessed, true), counters);
+            return (
+                FsNode::dir(path, modified, accessed, created, true),
+                counters,
+            );
         }
     };
 
@@ -227,7 +235,7 @@ fn scan_dir(path: &Path, metadata: Option<Metadata>, handle: &ScanHandle) -> (Fs
         }
     }
 
-    let mut node = FsNode::dir(path, modified, accessed, false);
+    let mut node = FsNode::dir(path, modified, accessed, created, false);
     node.size = size;
     node.files = files;
     node.dirs = dirs;
@@ -251,7 +259,7 @@ fn scan_entry(entry: &DirEntry, handle: &ScanHandle) -> Option<(FsNode, Counters
             Ok(meta) => meta,
             Err(_) => {
                 return Some((
-                    FsNode::dir(&path, None, None, true),
+                    FsNode::dir(&path, None, None, None, true),
                     Counters {
                         scanned: 1,
                         errors: 1,
@@ -266,7 +274,7 @@ fn scan_entry(entry: &DirEntry, handle: &ScanHandle) -> Option<(FsNode, Counters
     let metadata = match entry.metadata() {
         Ok(meta) => meta,
         Err(_) => {
-            let mut node = FsNode::dir(&path, None, None, true);
+            let mut node = FsNode::dir(&path, None, None, None, true);
             node.is_dir = false;
             return Some((
                 node,

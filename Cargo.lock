@@ -6943,6 +6943,7 @@ dependencies = [
 name = "treesz"
 version = "0.1.0"
 dependencies = [
+ "embed-resource",
  "gpui-kit",
  "raw-window-handle",
  "rayon",
