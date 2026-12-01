@@ -1515,6 +1515,16 @@ impl Render for TreeszApp {
             .bg(shell_bg())
             .text_color(ink())
             .text_xs()
+            // Standard mouse side buttons navigate the folder history, like a
+            // browser. Attached to the root so it works anywhere in the window.
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Back),
+                cx.listener(|this, _, _, cx| this.nav_back(cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Forward),
+                cx.listener(|this, _, _, cx| this.nav_forward(cx)),
+            )
             // ---------- custom title bar (Zed style) ----------
             .child(self.render_title_bar(cx))
             // ---------- compact info bar ----------
@@ -1811,8 +1821,7 @@ impl TreeszApp {
             let (hover_bg, active_bg, hover_fg) = control_colors(hue, danger);
             div()
                 .id(id)
-                .w(px(36.))
-                .h_full()
+                .size(px(38.))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1834,7 +1843,7 @@ impl TreeszApp {
                         _ => {}
                     }
                 })
-                .child(Icon::new(icon).xsmall())
+                .child(Icon::new(icon).small())
         };
 
         div()
@@ -1903,22 +1912,6 @@ impl TreeszApp {
                             .child("T"),
                     )
                     .child(div().font_medium().text_color(ink()).child("treesz")),
-            )
-            .child(
-                Button::new("nav-back")
-                    .ghost()
-                    .icon(IconName::ArrowLeft)
-                    .disabled(!self.can_go_back())
-                    .tooltip("后退：返回上次选中的文件夹")
-                    .on_click(cx.listener(|this, _, _, cx| this.nav_back(cx))),
-            )
-            .child(
-                Button::new("nav-forward")
-                    .ghost()
-                    .icon(IconName::ArrowRight)
-                    .disabled(!self.can_go_forward())
-                    .tooltip("前进：前往下一个文件夹")
-                    .on_click(cx.listener(|this, _, _, cx| this.nav_forward(cx))),
             )
             .child(
                 div().w(px(340.)).child(
