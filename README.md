@@ -45,7 +45,8 @@
 - 扫描结果可导出为 UTF-8 BOM 的 CSV，Excel 打开中文不乱码；导出在后台执行，大目录不卡 UI
 - 不跟随符号链接，避免循环引用
 - 主题、图形配色、列宽、列显隐、面板显隐、窗口位置与上次扫描路径写入配置文件：Windows `%APPDATA%\treesz\config.ini`、macOS `~/Library/Application Support/treesz/config.ini`、其他 Unix `~/.config/treesz/config.ini`
-- 自绘标题栏与紧凑布局：Windows 使用 Win32 拖拽；macOS 使用原生窗口拖拽与缩放，并隐藏系统红绿灯以避免两组窗口按钮重叠
+- 自绘标题栏与紧凑布局：Windows 使用 Win32 拖拽；macOS 保留系统标准红绿灯（左侧），自绘内容从红绿灯右侧开始，双击标题栏遵循系统"双击标题栏"设置
+- 关闭最后一个窗口即退出应用（Windows / macOS 一致）
 - Windows Release 为 GUI 子系统，双击启动不会弹出控制台窗口（`cargo run` 调试时保留）；macOS 发布为 `.app` 应用包
 
 ---
@@ -141,7 +142,7 @@ build.rs          # Windows 下通过 embed-resource 将图标嵌入可执行文
 
 ## 已知限制
 
-- macOS 使用自绘标题栏，因此系统红绿灯按钮被隐藏；关闭 / 最小化 / 缩放请使用窗口右侧按钮或对应的系统快捷键。
+- macOS 标题栏沿用系统标准红绿灯，界面细节（如紧凑行高）与 Windows 略有差异。
 - 不跟随符号链接；硬链接可能重复计入体积（后续规划）。
 - 最后访问时间依赖操作系统和文件系统策略，可能不准确。
 - 不提供删除、移动、重命名等破坏性文件操作。

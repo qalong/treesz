@@ -2185,6 +2185,13 @@ impl TreeszApp {
     }
 
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        // macOS traffic lights occupy the left edge of the titlebar; other
+        // platforms use the compact padding from the original design.
+        let titlebar_left_padding = if cfg!(target_os = "macos") {
+            px(80.)
+        } else {
+            px(8.)
+        };
         // Theme-aware hover/active colors. GPUI's `active()` is the pressed
         // state, so the three window buttons now behave like every other
         // control in both dark and light themes.
@@ -2260,7 +2267,8 @@ impl TreeszApp {
             .flex()
             .items_center()
             .gap_2()
-            .px_2()
+            .pl(titlebar_left_padding)
+            .pr(px(8.))
             .flex_shrink_0()
             .border_b_1()
             .border_color(line())
@@ -2276,6 +2284,9 @@ impl TreeszApp {
                     // toggles maximize/restore, even over the theme/palette
                     // buttons that sit next to the search box.
                     if event.click_count == 2 {
+                        #[cfg(target_os = "macos")]
+                        window.titlebar_double_click();
+                        #[cfg(not(target_os = "macos"))]
                         toggle_window_zoom(window);
                         return;
                     }
@@ -2506,18 +2517,32 @@ impl TreeszApp {
                 ),
                 _ => this,
             })
-            .child(control("win-min", IconName::WindowMinimize, WindowControlArea::Min, 220.0))
-            .child(control(
-                "win-max",
-                if self.config.window_maximized {
-                    IconName::WindowRestore
-                } else {
-                    IconName::WindowMaximize
-                },
-                WindowControlArea::Max,
-                248.0,
-            ))
-            .child(control("win-close", IconName::WindowClose, WindowControlArea::Close, 0.0))
+            // macOS uses AppKit's native traffic lights; drawing our own
+            // buttons as well would give the window two sets of controls.
+            .when(!cfg!(target_os = "macos"), |this| {
+                this.child(control(
+                    "win-min",
+                    IconName::WindowMinimize,
+                    WindowControlArea::Min,
+                    220.0,
+                ))
+                .child(control(
+                    "win-max",
+                    if self.config.window_maximized {
+                        IconName::WindowRestore
+                    } else {
+                        IconName::WindowMaximize
+                    },
+                    WindowControlArea::Max,
+                    248.0,
+                ))
+                .child(control(
+                    "win-close",
+                    IconName::WindowClose,
+                    WindowControlArea::Close,
+                    0.0,
+                ))
+            })
     }
 
     fn render_infobar(&self) -> impl IntoElement {
@@ -4038,6 +4063,9 @@ fn main() {
     logging::init();
     logging::info(format!("启动 TreeSZ v{}", env!("CARGO_PKG_VERSION")));
     application()
+        // On macOS GPUI keeps the process alive after the last window closes.
+        // TreeSZ is a single-window app, so closing it should quit the app.
+        .with_quit_mode(QuitMode::LastWindowClosed)
         .with_assets(assets::Assets)
         .run(|cx| {
             init(cx);
@@ -4057,25 +4085,30 @@ fn main() {
                 WindowBounds::Windowed(saved_bounds)
             };
             let restore_maximized = config.window_maximized;
-            let options = WindowOptions {
+            // Keep AppKit's standard red/yellow/green buttons on macOS.
+            #[cfg(target_os = "macos")]
+            let traffic_light_position = Some(point(px(9.), px(9.)));
+            #[cfg(not(target_os = "macos"))]
+            let traffic_light_position = None;
+            let mut options = WindowOptions {
                 window_bounds: Some(window_bounds),
                 titlebar: Some(TitlebarOptions {
                     title: None,
                     appears_transparent: true,
-                    traffic_light_position: None,
+                    traffic_light_position,
                 }),
                 ..Default::default()
             };
+            #[cfg(target_os = "macos")]
+            {
+                // We draw and move our own titlebar content; let AppKit know
+                // so it doesn't also claim the area as a system drag region.
+                options.app_owns_titlebar_drag = true;
+            }
             open_window(options, cx, |window, cx| {
                 #[cfg(target_os = "macos")]
-                {
-                    // The app draws its own compact titlebar with controls on
-                    // the right, so hide AppKit's traffic lights to avoid two
-                    // competing sets of window buttons.
-                    window.set_native_titlebar_visibility(false);
-                    if restore_maximized {
-                        window.zoom_window();
-                    }
+                if restore_maximized {
+                    window.zoom_window();
                 }
                 window.set_window_title("TreeSZ · 目录空间分析");
                 cx.new(|cx| TreeszApp::new(window, cx, config))
