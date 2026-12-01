@@ -1,10 +1,11 @@
 //! Lightweight settings persistence (plain `key=value` file, no extra deps).
 //!
-//! Stored under `%APPDATA%/treesz/config.ini` on Windows and
-//! `$HOME/.config/treesz/config.ini` elsewhere.
+//! Stored under `%APPDATA%/treesz/config.ini` on Windows,
+//! `~/Library/Application Support/treesz/config.ini` on macOS, and
+//! `$HOME/.config/treesz/config.ini` on other Unix systems.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ThemeChoice {
@@ -163,13 +164,46 @@ fn parse_columns(value: &str, fallback: u32) -> u32 {
     if mask == 0 { fallback } else { mask }
 }
 
+/// Directory for settings, resolved from the user's home directory.
+/// Kept separate from [`Config::path`] so the platform layout can be tested.
+fn config_dir_in(home: &Path) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        home.join("Library").join("Application Support").join("treesz")
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        home.join(".config").join("treesz")
+    }
+    #[cfg(windows)]
+    {
+        home.join("AppData").join("Roaming").join("treesz")
+    }
+}
+
+#[cfg(windows)]
+pub fn config_dir() -> PathBuf {
+    std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .map(|base| base.join("treesz"))
+        .or_else(|| std::env::var_os("HOME").map(|home| config_dir_in(Path::new(&home))))
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default().join(".treesz"))
+}
+
+#[cfg(not(windows))]
+pub fn config_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(|home| config_dir_in(Path::new(&home)))
+        .unwrap_or_else(|| {
+            std::env::current_dir()
+                .unwrap_or_default()
+                .join(".treesz")
+        })
+}
+
 impl Config {
     pub fn path() -> PathBuf {
-        let base = std::env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-        base.join("treesz").join("config.ini")
+        config_dir().join("config.ini")
     }
 
     pub fn load() -> Self {
@@ -288,5 +322,16 @@ mod tests {
         assert_eq!(parse_columns("999", 0x7f), 0x7f);
         assert_eq!(parse_columns("0", 0x7f), 0x7f);
         assert_eq!(parse_columns("x", 0x7f), 0x7f);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_config_lives_in_application_support() {
+        let dir = config_dir_in(Path::new("/Users/alice"));
+        assert_eq!(
+            dir,
+            PathBuf::from("/Users/alice/Library/Application Support/treesz")
+        );
+        assert_eq!(dir.join("config.ini").file_name(), Some(std::ffi::OsStr::new("config.ini")));
     }
 }

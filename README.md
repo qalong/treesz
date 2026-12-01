@@ -10,14 +10,14 @@
 - 表格列宽可拖拽调整，右键表头勾选要显示的列；支持文件类型、创建日期、最后访问日期
 - 点击列标题即可排序（再点一次切换升降序），无需单独排序工具栏
 - 鼠标前进 / 后退侧键沿历史快速导航文件夹（返回上次选中的目录）
-- 文件行与 Treemap 色块支持右键菜单（打开、定位、复制路径、属性）
+- 文件行与 Treemap 色块支持右键菜单（打开、在系统文件管理器中定位、复制路径、属性）
 - 主题切换：跟随系统 / 深色 / 浅色，设置自动保存
 - 标题栏「检查更新」按钮，通过 GitHub Releases 查询新版本
 - 扫描前校验目录路径（不存在 / 非文件夹 / 无权限都会明确提示）
 - Treemap 配色：默认「越大越深」，可一键切回原有冷色渐变
 - 暗黑科技风配色、自绘标题栏、无红色系视觉干扰
 
-> 当前主要面向 Windows 桌面端。网络协议扫描和 Everything 加速仍在路线图中，尚未实现。
+> 当前支持 **Windows 10 / 11** 与 **macOS 12+**（Apple Silicon / Intel）。网络协议扫描和 Everything 加速仍在路线图中，尚未实现。
 
 ## 界面截图
 
@@ -44,9 +44,9 @@
 - 标题栏按钮带图标，支持选择目录、开始 / 取消扫描、导出 CSV、切换主题 / 图形配色和面板显隐
 - 扫描结果可导出为 UTF-8 BOM 的 CSV，Excel 打开中文不乱码；导出在后台执行，大目录不卡 UI
 - 不跟随符号链接，避免循环引用
-- 主题、图形配色、列宽、列显隐、面板显隐、窗口位置与上次扫描路径写入配置文件（Windows：`%APPDATA%\treesz\config.ini`）
-- 自绘标题栏与紧凑布局，尽量贴近原生桌面体验
-- Release 为 GUI 子系统，双击启动不会弹出控制台窗口（`cargo run` 调试时保留）
+- 主题、图形配色、列宽、列显隐、面板显隐、窗口位置与上次扫描路径写入配置文件：Windows `%APPDATA%\treesz\config.ini`、macOS `~/Library/Application Support/treesz/config.ini`、其他 Unix `~/.config/treesz/config.ini`
+- 自绘标题栏与紧凑布局：Windows 使用 Win32 拖拽；macOS 使用原生窗口拖拽与缩放，并隐藏系统红绿灯以避免两组窗口按钮重叠
+- Windows Release 为 GUI 子系统，双击启动不会弹出控制台窗口（`cargo run` 调试时保留）；macOS 发布为 `.app` 应用包
 
 ---
 
@@ -54,9 +54,10 @@
 
 ### 环境要求
 
-- Windows 10 / 11
+- Windows 10 / 11，或 macOS 12+（Apple Silicon / Intel）
 - Rust 工具链（Edition 2024，建议 Rust 1.85+）
 - Git
+- macOS 额外需要 Xcode Command Line Tools（`xcode-select --install`）
 
 ### 构建与运行
 
@@ -69,8 +70,13 @@ cargo run --release
 如果你已经在项目目录里：
 
 ```bash
+# Windows
 cargo build --release
 .\target\release\treesz.exe
+
+# macOS
+cargo build --release
+./target/release/treesz
 ```
 
 开发调试模式：
@@ -80,7 +86,7 @@ cargo run
 cargo test
 ```
 
-Release 配置使用 `opt-level = "s"`、`thin LTO`、`panic = "abort"` 和 `strip = "symbols"`，产物体积约 13 MB（Windows x86_64，实际大小随工具链版本变化）。
+Release 配置使用 `opt-level = "s"`、`thin LTO`、`panic = "abort"` 和 `strip = "symbols"`，产物体积约 13 MB（Windows x86_64，实际大小随工具链版本变化）。CI 会分别打包 `windows-x64.zip`、`macos-arm64.zip` 和 `macos-x64.zip`；macOS 包内为可直接拖入「应用程序」的 `TreeSZ.app`。
 
 ---
 
@@ -93,7 +99,7 @@ Release 配置使用 `opt-level = "s"`、`thin LTO`、`panic = "abort"` 和 `str
 5. 切换到「大文件 / 老文件 / 分布」标签页查看专项结果；部分标签页提供阈值和视图切换。
 6. 在表格列头上右键可勾选显示哪些列（大小、占比、文件数、类型、创建日期、修改日期、最后访问）；拖动列头右侧的窄条调整列宽，设置自动保存。
 7. 标题栏右侧两个面板按钮可单独隐藏列表或图表；都隐藏时工作区中央会出现恢复按钮，不会卡死。
-8. 在文件行或 Treemap 色块上右键，可打开文件 / 文件夹、在资源管理器中定位、复制路径或查看属性。
+8. 在文件行或 Treemap 色块上右键，可打开文件 / 文件夹、在资源管理器（macOS 为 Finder）中定位、复制路径或查看属性。
 9. 点击标题栏调色板按钮切换界面主题（跟随系统 / 深色 / 浅色），点击饼图按钮切换 Treemap 配色；点击导出按钮保存 CSV。
 
 > 提示：Windows 默认策略可能不更新 NTFS 的最后访问时间。此时请在「老文件」面板切换到“最后修改”基准，以获得可靠结果。
@@ -124,8 +130,9 @@ src/
 └── config.rs     # 主题/配色/列宽/面板/窗口/路径设置持久化
 assets/
 ├── treesz.png    # 透明背景应用图标（源文件）
-└── treesz.ico    # Windows 多尺寸图标（16–256px）
-build.rs          # 通过 embed-resource 将图标嵌入可执行文件
+├── treesz.ico    # Windows 多尺寸图标（16–256px）
+└── treesz.icns   # macOS 应用包图标
+build.rs          # Windows 下通过 embed-resource 将图标嵌入可执行文件
 ```
 
 完整路线图见 [ROADMAP.md](ROADMAP.md)。当前已完成：A1 大文件 Top N、A2 老文件分析、A3 分布统计、C1 CSV 导出、F3 符号链接不跟随。Everything 加速（A4）为暂缓的可选方案，SFTP / WebDAV / S3 等网络后端（D 组）处于规划阶段。
@@ -134,7 +141,7 @@ build.rs          # 通过 embed-resource 将图标嵌入可执行文件
 
 ## 已知限制
 
-- 自绘标题栏的拖拽逻辑目前只对 Windows 做了专门适配。
+- macOS 使用自绘标题栏，因此系统红绿灯按钮被隐藏；关闭 / 最小化 / 缩放请使用窗口右侧按钮或对应的系统快捷键。
 - 不跟随符号链接；硬链接可能重复计入体积（后续规划）。
 - 最后访问时间依赖操作系统和文件系统策略，可能不准确。
 - 不提供删除、移动、重命名等破坏性文件操作。
@@ -154,9 +161,13 @@ cargo test
 
 ## 发布与自动更新
 
-`.github/workflows/release.yml` 定义了自动发布流程：推送 `v*` 标签（例如 `git tag v0.2.0 && git push origin v0.2.0`）或在 Actions 页面手动触发时，工作流会在 Windows 环境编译 release 版本、校验 PE 子系统为 GUI（无控制台），并将便携版 `treesz-<版本>-windows-x64.zip` 附加到 GitHub Release。
+`.github/workflows/release.yml` 定义了自动发布流程：推送 `v*` 标签（例如 `git tag v0.2.0 && git push origin v0.2.0`）或在 Actions 页面手动触发时，工作流会并行构建三个产物并附加到 GitHub Release：
 
-应用标题栏的「检查更新」按钮通过 GitHub Releases API 查询最新正式版，与当前版本（`Cargo.toml` 的 `version`）比较；发现新版本时提示并可直接打开发布页。这为后续实现应用内一键下载更新提供了基础。
+- `treesz-<版本>-windows-x64.zip`：便携版 exe，校验 PE 子系统为 GUI（无控制台）
+- `treesz-<版本>-macos-arm64.zip`：Apple Silicon 版 `TreeSZ.app`
+- `treesz-<版本>-macos-x64.zip`：Intel 版 `TreeSZ.app`
+
+应用标题栏的「检查更新」按钮通过 GitHub Releases API 查询最新正式版，与当前版本（`Cargo.toml` 的 `version`）比较；发现新版本时按当前系统 / 架构选取对应 zip，支持一键下载并保存到「下载」目录（Windows 用 Explorer、macOS 用 Finder 定位）。
 
 ---
 

@@ -1,9 +1,8 @@
 name: Release
 
-# Build a Windows installer-free portable exe and attach it to a GitHub
-# Release. Pushing a `v*` tag (e.g. v0.2.0) publishes a new release, which is
-# the foundation for a future in-app auto-updater that checks the latest
-# release via the GitHub API.
+# Build portable packages for Windows and macOS and attach them to a GitHub
+# Release. Pushing a `v*` tag (e.g. v0.2.0) publishes a new release; manual
+# runs only build the artifacts so packaging can be verified.
 
 on:
   push:
@@ -49,10 +48,103 @@ jobs:
           Copy-Item README.md dist\README.md
           Compress-Archive -Path dist\* -DestinationPath "treesz-$version-windows-x64.zip"
 
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: treesz-*-windows-x64.zip
+          if-no-files-found: error
+
+  build-macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            arch: arm64
+          - target: x86_64-apple-darwin
+            arch: x64
+    runs-on: macos-14
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build release
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Package .app bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${{ github.ref_name }}"
+          if [[ "$version" != v* ]]; then version="dev"; fi
+          bundle_version="${version#v}"
+
+          app="dist/TreeSZ.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          cp "target/${{ matrix.target }}/release/treesz" "$app/Contents/MacOS/treesz"
+          cp assets/treesz.icns "$app/Contents/Resources/treesz.icns"
+          cat > "$app/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
+            <key>CFBundleExecutable</key><string>treesz</string>
+            <key>CFBundleIconFile</key><string>treesz.icns</string>
+            <key>CFBundleIdentifier</key><string>com.qalong.treesz</string>
+            <key>CFBundleName</key><string>TreeSZ</string>
+            <key>CFBundleDisplayName</key><string>TreeSZ</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>$bundle_version</string>
+            <key>CFBundleVersion</key><string>$bundle_version</string>
+            <key>LSMinimumSystemVersion</key><string>12.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          EOF
+          cp README.md dist/README.md
+          (
+            cd dist
+            zip -qry "../treesz-$version-macos-${{ matrix.arch }}.zip" TreeSZ.app README.md
+          )
+          echo "packaged: treesz-$version-macos-${{ matrix.arch }}.zip"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}
+          path: treesz-*-macos-${{ matrix.arch }}.zip
+          if-no-files-found: error
+
+  publish:
+    needs: [build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: List packages
+        run: ls -lh artifacts
+
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          files: treesz-*-windows-x64.zip
+          files: artifacts/treesz-*.zip
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

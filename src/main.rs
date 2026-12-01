@@ -237,6 +237,8 @@ enum UpdateCheck {
     Available {
         version: String,
         download_url: String,
+        /// Release asset filename, also used as the downloaded file name.
+        asset_name: String,
     },
     Error(String),
 }
@@ -408,10 +410,9 @@ impl TreeszApp {
             this.config.window_y = origin.y.into();
             this.config.window_w = size.width.into();
             this.config.window_h = size.height.into();
-            this.config.window_maximized = matches!(
-                window.window_bounds(),
-                WindowBounds::Maximized(_) | WindowBounds::Fullscreen(_)
-            );
+            // On macOS a zoomed window keeps `WindowBounds::Windowed`, so ask
+            // the platform directly instead of inferring zoom from the bounds.
+            this.config.window_maximized = window.is_maximized();
             this.config.save();
         });
 
@@ -907,9 +908,9 @@ impl TreeszApp {
     /// Download the release zip into the user's Downloads folder. The HTTP
     /// work runs off the UI thread; byte counters are shared via atomics.
     fn download_update(&mut self, cx: &mut Context<Self>) {
-        let (version, download_url) = match self.update_check.as_ref() {
-            Some(UpdateCheck::Available { version, download_url, .. }) => {
-                (version.clone(), download_url.clone())
+        let (version, download_url, asset_name) = match self.update_check.as_ref() {
+            Some(UpdateCheck::Available { version, download_url, asset_name, .. }) => {
+                (version.clone(), download_url.clone(), asset_name.clone())
             }
             _ => return,
         };
@@ -929,10 +930,11 @@ impl TreeszApp {
         self.download_task = Some(cx.spawn(async move |this, cx| {
             let version = version.clone();
             let url = download_url.clone();
+            let file_name = asset_name.clone();
             let counters = progress.clone();
             let result = cx
                 .background_spawn(async move {
-                    download_release_to_disk(&version, &url, &counters)
+                    download_release_to_disk(&version, &file_name, &url, &counters)
                 })
                 .await;
 
@@ -2066,7 +2068,7 @@ impl TreeszApp {
                 format!("当前版本 v{}，没有可用的更新。", env!("CARGO_PKG_VERSION")),
                 Some("关闭"),
             ),
-            UpdateCheck::Available { version, download_url: _ } => (
+            UpdateCheck::Available { version, .. } => (
                 IconName::ArrowUp,
                 "发现新版本",
                 format!("新版本 v{} 已发布，可直接在应用内下载更新包。", version),
@@ -3600,6 +3602,7 @@ fn download_dir() -> PathBuf {
 /// Writes to a `.part` file first so a failed download never looks complete.
 fn download_release_to_disk(
     version: &str,
+    asset_name: &str,
     url: &str,
     progress: &DownloadProgress,
 ) -> Result<PathBuf, String> {
@@ -3620,8 +3623,9 @@ fn download_release_to_disk(
         .store(response.content_length().unwrap_or(0), Ordering::Relaxed);
 
     let dir = download_dir();
-    let dest = dir.join(format!("treesz-v{}-windows-x64.zip", version));
-    let temp = dir.join(format!("treesz-v{}-windows-x64.zip.part", version));
+    let file_name = safe_asset_filename(asset_name, version);
+    let dest = dir.join(&file_name);
+    let temp = dir.join(format!("{file_name}.part"));
     let mut file = std::fs::File::create(&temp)
         .map_err(|err| format!("无法创建下载文件：{}", err))?;
     let mut buffer = [0u8; 64 * 1024];
@@ -3651,7 +3655,11 @@ fn reveal_download(path: &Path) {
     {
         let _ = std::process::Command::new("explorer").arg(path).spawn();
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg("-R").arg(path).spawn();
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = path;
     }
@@ -3662,6 +3670,52 @@ fn reveal_download(path: &Path) {
 struct GithubAsset {
     name: String,
     browser_download_url: String,
+}
+
+/// Release zip suffix for the platform the binary was built for.
+fn release_asset_suffix() -> &'static str {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        "macos-arm64.zip"
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        "macos-x64.zip"
+    }
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    {
+        "windows-arm64.zip"
+    }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        "windows-x64.zip"
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        "portable.zip"
+    }
+    #[cfg(all(windows, not(any(target_arch = "aarch64", target_arch = "x86_64"))))]
+    {
+        "windows-portable.zip"
+    }
+}
+
+/// Pick the asset matching this OS and CPU, falling back to any zip so an
+/// older release without platform-specific packages still works.
+fn pick_release_asset(assets: &[GithubAsset]) -> Option<&GithubAsset> {
+    assets
+        .iter()
+        .find(|asset| asset.name.ends_with(release_asset_suffix()))
+        .or_else(|| assets.iter().find(|asset| asset.name.ends_with(".zip")))
+}
+
+/// Keep only a plain zip filename from the release API before writing to disk.
+fn safe_asset_filename(asset_name: &str, version: &str) -> String {
+    Path::new(asset_name)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".zip"))
+        .unwrap_or_else(|| format!("treesz-v{}-{}", version, release_asset_suffix()))
 }
 
 #[derive(serde::Deserialize)]
@@ -3727,16 +3781,11 @@ fn check_latest_release(current: &str) -> UpdateCheck {
         return UpdateCheck::UpToDate;
     }
     if version_is_newer(&release.tag_name, current) {
-        let download_url = release
-            .assets
-            .iter()
-            .find(|asset| asset.name.contains("windows-x64.zip"))
-            .or_else(|| release.assets.iter().find(|asset| asset.name.ends_with(".zip")))
-            .map(|asset| asset.browser_download_url.clone())
-            .unwrap_or_default();
+        let asset = pick_release_asset(&release.assets);
         UpdateCheck::Available {
             version: release.tag_name.trim_start_matches('v').to_string(),
-            download_url,
+            download_url: asset.map(|asset| asset.browser_download_url.clone()).unwrap_or_default(),
+            asset_name: asset.map(|asset| asset.name.clone()).unwrap_or_default(),
         }
     } else {
         UpdateCheck::UpToDate
@@ -3997,11 +4046,17 @@ fn main() {
                 origin: point(px(config.window_x), px(config.window_y)),
                 size: size(px(config.window_w), px(config.window_h)),
             };
+            // macOS has no persisted "zoomed" bounds; restore via zoom after
+            // the window exists. Windows keeps its native maximized state.
+            #[cfg(target_os = "macos")]
+            let window_bounds = WindowBounds::Windowed(saved_bounds);
+            #[cfg(not(target_os = "macos"))]
             let window_bounds = if config.window_maximized {
                 WindowBounds::Maximized(saved_bounds)
             } else {
                 WindowBounds::Windowed(saved_bounds)
             };
+            let restore_maximized = config.window_maximized;
             let options = WindowOptions {
                 window_bounds: Some(window_bounds),
                 titlebar: Some(TitlebarOptions {
@@ -4012,11 +4067,65 @@ fn main() {
                 ..Default::default()
             };
             open_window(options, cx, |window, cx| {
+                #[cfg(target_os = "macos")]
+                {
+                    // The app draws its own compact titlebar with controls on
+                    // the right, so hide AppKit's traffic lights to avoid two
+                    // competing sets of window buttons.
+                    window.set_native_titlebar_visibility(false);
+                    if restore_maximized {
+                        window.zoom_window();
+                    }
+                }
                 window.set_window_title("TreeSZ · 目录空间分析");
                 cx.new(|cx| TreeszApp::new(window, cx, config))
             })
             .expect("Failed to open window");
         });
     logging::info("退出 TreeSZ");
+}
+
+#[cfg(test)]
+mod update_tests {
+    // gpui_kit::prelude exports a `test` macro; import only what we need so
+    // `#[test]` keeps referring to Rust's built-in attribute.
+    use crate::{GithubAsset, pick_release_asset, release_asset_suffix, safe_asset_filename};
+
+    fn asset(name: &str) -> GithubAsset {
+        GithubAsset {
+            name: name.to_string(),
+            browser_download_url: format!("https://example.com/{name}"),
+        }
+    }
+
+    #[test]
+    fn picks_matching_platform_zip() {
+        let suffix = release_asset_suffix();
+        let assets = vec![
+            asset("treesz-v9.9.9-windows-x64.zip"),
+            asset("treesz-v9.9.9-macos-arm64.zip"),
+            asset(&format!("treesz-v9.9.9-{suffix}")),
+        ];
+        let picked = pick_release_asset(&assets).expect("release zip");
+        assert!(picked.name.ends_with(suffix));
+        assert_eq!(safe_asset_filename(&picked.name, "9.9.9"), picked.name);
+    }
+
+    #[test]
+    fn falls_back_to_any_zip() {
+        let assets = vec![asset("treesz-legacy.zip"), asset("source.tar.gz")];
+        let picked = pick_release_asset(&assets).expect("legacy zip");
+        assert_eq!(picked.name, "treesz-legacy.zip");
+    }
+
+    #[test]
+    fn sanitizes_asset_filename() {
+        let fallback = safe_asset_filename("../../evil.txt", "1.2.3");
+        assert_eq!(fallback, format!("treesz-v1.2.3-{}", release_asset_suffix()));
+        assert_eq!(
+            safe_asset_filename("treesz-v1.2.3-macos-arm64.zip", "1.2.3"),
+            "treesz-v1.2.3-macos-arm64.zip"
+        );
+    }
 }
 
