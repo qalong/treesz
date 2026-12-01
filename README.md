@@ -19,6 +19,10 @@
 
 > 当前主要面向 Windows 桌面端。网络协议扫描和 Everything 加速仍在路线图中，尚未实现。
 
+## 界面截图
+
+![TreeSZ 主界面：左侧目录树 + 右侧 Treemap 面积图](assets/screenshot.png)
+
 ---
 
 ## 功能一览
@@ -57,7 +61,7 @@
 ### 构建与运行
 
 ```bash
-git clone https://github.com/<owner>/treesz.git
+git clone https://github.com/qalong/treesz.git
 cd treesz
 cargo run --release
 ```
