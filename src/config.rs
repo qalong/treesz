@@ -251,7 +251,9 @@ impl Config {
         text.push_str(&format!("window_w={:.0}\n", self.window_w));
         text.push_str(&format!("window_h={:.0}\n", self.window_h));
         text.push_str(&format!("window_maximized={}\n", self.window_maximized));
-        let _ = fs::write(path, text);
+        if let Err(err) = fs::write(path, text) {
+            crate::logging::error(format!("保存配置失败：{}", err));
+        }
     }
 }
 

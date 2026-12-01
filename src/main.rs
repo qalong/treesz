@@ -5,6 +5,7 @@
 mod analysis;
 mod config;
 mod format;
+mod logging;
 mod scanner;
 mod treemap;
 
@@ -691,11 +692,13 @@ impl TreeszApp {
             None
         };
         if let Some(message) = invalid {
+            logging::warn(format!("扫描路径无效：{} — {}", path.display(), message));
             self.scan_error = Some(message);
             cx.notify();
             return;
         }
         self.scan_error = None;
+        logging::info(format!("开始扫描：{}", path.display()));
 
         self.config.last_path = Some(path.clone());
         self.config.save();
@@ -757,6 +760,15 @@ impl TreeszApp {
                     .map(|started| started.elapsed())
                     .unwrap_or_default();
                 if let Some(root) = &view.root {
+                    logging::info(format!(
+                        "扫描完成：{} · {} 文件 / {} 目录 / {} · {:.2}s · {} 项无法读取",
+                        root.path.display(),
+                        root.files,
+                        root.dirs,
+                        human_size(root.size),
+                        view.scan_elapsed.as_secs_f64(),
+                        view.errors
+                    ));
                     view.expanded.insert(root.path.clone());
                 }
                 view.scan_handle = None;
@@ -1926,12 +1938,15 @@ impl TreeszApp {
                 format!("新版本 v{} 已发布，可前往下载页面获取。", version),
                 Some("前往下载"),
             ),
-            UpdateCheck::Error(err) => (
-                IconName::CircleX,
-                "检查更新失败",
-                err.clone(),
-                Some("关闭"),
-            ),
+            UpdateCheck::Error(err) => {
+                logging::warn(format!("检查更新失败：{}", err));
+                (
+                    IconName::CircleX,
+                    "检查更新失败",
+                    err.clone(),
+                    Some("关闭"),
+                )
+            }
         };
         let download_url = match check {
             UpdateCheck::Available { url, .. } => Some(url.clone()),
@@ -3669,6 +3684,8 @@ fn start_titlebar_drag(window: &mut Window) {
 }
 
 fn main() {
+    logging::init();
+    logging::info(format!("启动 TreeSZ v{}", env!("CARGO_PKG_VERSION")));
     application()
         .with_assets(assets::Assets)
         .run(|cx| {
@@ -3698,5 +3715,6 @@ fn main() {
             })
             .expect("Failed to open window");
         });
+    logging::info("退出 TreeSZ");
 }
 
