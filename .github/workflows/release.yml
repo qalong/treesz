@@ -1,9 +1,9 @@
 name: Release
 
-# Build a Windows installer-free portable exe and attach it to a GitHub
-# Release. Pushing a `v*` tag (e.g. v0.2.0) publishes a new release, which is
-# the foundation for a future in-app auto-updater that checks the latest
-# release via the GitHub API.
+# 发布流程：推送 v* 标签（例如 v0.2.0）或在 Actions 页面手动触发。
+# 发布前先在 Windows 与 macOS 双平台验证代码（check/test/clippy），
+# 全部通过后并行构建两个系统的 release 程序并附加到 GitHub Release。
+# 手动触发只构建产物、不发布，便于校验打包。
 
 on:
   push:
@@ -15,7 +15,39 @@ permissions:
   contents: write
 
 jobs:
+  # 发布门禁：两个平台都要通过验证，publish 才会执行。
+  verify:
+    name: Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - windows-latest
+          - macos-14
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check (all targets)
+        run: cargo check --all-targets
+
+      - name: Test
+        run: cargo test --all-targets
+
+      - name: Clippy (deny warnings)
+        run: cargo clippy --all-targets -- -D warnings
+
   build-windows:
+    needs: verify
     runs-on: windows-latest
     steps:
       - name: Checkout
@@ -49,10 +81,81 @@ jobs:
           Copy-Item README.md dist\README.md
           Compress-Archive -Path dist\* -DestinationPath "treesz-$version-windows-x64.zip"
 
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: treesz-*-windows-x64.zip
+          if-no-files-found: error
+
+  build-macos:
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            arch: arm64
+          - target: x86_64-apple-darwin
+            arch: x64
+    runs-on: macos-14
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build and package .app bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${{ github.ref_name }}"
+          if [[ "$version" != v* ]]; then version="dev"; fi
+          bundle_version="${version#v}"
+
+          # 本地脚本与 CI 共用同一套打包逻辑（Info.plist / 图标 / 目录结构）。
+          ./scripts/package-macos.sh --target "${{ matrix.target }}" --version "$bundle_version"
+
+          cp README.md dist/README.md
+          (
+            cd dist
+            zip -qry "../treesz-$version-macos-${{ matrix.arch }}.zip" TreeSZ.app README.md
+          )
+          echo "packaged: treesz-$version-macos-${{ matrix.arch }}.zip"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}
+          path: treesz-*-macos-${{ matrix.arch }}.zip
+          if-no-files-found: error
+
+  publish:
+    needs: [build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: List packages
+        run: ls -lh artifacts
+
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          files: treesz-*-windows-x64.zip
+          files: artifacts/treesz-*.zip
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -1,7 +1,8 @@
 //! 本地文件日志。不引入任何第三方依赖，保持二进制小巧。
 //!
-//! 日志默认写在可执行文件旁的 `logs/treesz.log`；若程序目录不可写
-//! （例如装进了 Program Files），回退到 `%APPDATA%/treesz/logs/`。
+//! Windows 上日志默认写在可执行文件旁的 `logs/treesz.log`，不可写时回退到
+//! `%APPDATA%/treesz/logs/`；macOS 上写在 `~/Library/Logs/treesz/`（应用包内
+//! 通常不可写，因此用户目录优先），其他 Unix 回退到 `~/.config/treesz/logs/`。
 //! 文件超过 1 MiB 时轮转一次为 `treesz.log.1`，磁盘占用上限约 2 MiB。
 
 use std::fs::{self, File, OpenOptions};
@@ -36,22 +37,45 @@ pub fn error(message: impl AsRef<str>) {
     write_line("ERROR", message.as_ref());
 }
 
-/// 选第一个可写的目录并打开日志文件；每次启动只做一次元数据检查。
-fn open_log() -> Option<File> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
+#[cfg(target_os = "macos")]
+fn mac_log_dirs_in(home: &Path) -> Vec<PathBuf> {
+    vec![
+        home.join("Library").join("Logs").join("treesz"),
+        home.join("Library")
+            .join("Application Support")
+            .join("treesz")
+            .join("logs"),
+        home.join(".config").join("treesz").join("logs"),
+    ]
+}
+
+/// Candidate log directories, in priority order. The executable directory is
+/// last on macOS so a bundled `.app` is never modified at runtime.
+fn log_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME") {
+        dirs.extend(mac_log_dirs_in(Path::new(&home)));
+    }
+    #[cfg(windows)]
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        dirs.push(PathBuf::from(appdata).join("treesz").join("logs"));
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    if let Some(home) = std::env::var_os("HOME") {
+        dirs.push(PathBuf::from(home).join(".config").join("treesz").join("logs"));
+    }
     if let Ok(exe) = std::env::current_exe()
         && let Some(parent) = exe.parent()
     {
-        candidates.push(parent.join("logs"));
+        dirs.push(parent.join("logs"));
     }
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        candidates.push(PathBuf::from(appdata).join("treesz").join("logs"));
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        candidates.push(PathBuf::from(home).join(".config").join("treesz").join("logs"));
-    }
+    dirs
+}
 
-    for dir in candidates {
+/// 选第一个可写的目录并打开日志文件；每次启动只做一次元数据检查。
+fn open_log() -> Option<File> {
+    for dir in log_dirs() {
         if fs::create_dir_all(&dir).is_err() {
             continue;
         }
@@ -170,4 +194,23 @@ fn utc_parts(seconds: u64) -> (i64, i64, i64, u64, u64, u64) {
         (remainder % 3600) / 60,
         remainder % 60,
     )
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utc_parts_converts_known_instant() {
+        assert_eq!(utc_parts(0), (1970, 1, 1, 0, 0, 0));
+        assert_eq!(utc_parts(1_736_928_000), (2025, 1, 15, 8, 0, 0));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_logs_prefer_user_library() {
+        let dirs = mac_log_dirs_in(Path::new("/Users/alice"));
+        assert_eq!(dirs[0], PathBuf::from("/Users/alice/Library/Logs/treesz"));
+        assert!(dirs.iter().all(|dir| dir.starts_with("/Users/alice")));
+    }
 }

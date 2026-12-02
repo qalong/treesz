@@ -411,8 +411,11 @@ mod perf_probe {
     #[test]
     #[ignore]
     fn probe() {
-        let root = std::path::PathBuf::from(std::env::var("USERPROFILE").unwrap())
-            .join(".rustup");
+        let home = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .expect("设置 HOME 后再运行性能探针");
+        let root = std::path::PathBuf::from(home).join(".rustup");
+        assert!(root.is_dir(), "性能探针目录不存在：{}", root.display());
         let h = ScanHandle::new();
         let t = Instant::now();
         let tree = scan(&root, &h);
