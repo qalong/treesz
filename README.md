@@ -134,7 +134,8 @@ src/
 ├── analysis.rs   # Top N、老文件、分布统计、CSV 字段
 ├── treemap.rs    # Squarify 布局算法
 ├── format.rs     # 体积、数量、日期格式化
-└── config.rs     # 主题/配色/列宽/面板/窗口/路径设置持久化
+├── config.rs     # 主题/配色/列宽/面板/窗口/路径设置持久化
+└── platform.rs   # 平台兼容层：退出模式、标题栏/快捷键策略、文件定位、更新包命名
 assets/
 ├── treesz.png    # 透明背景应用图标（源文件）
 ├── treesz.ico    # Windows 多尺寸图标（16–256px）
@@ -165,19 +166,36 @@ build.rs          # Windows 下通过 embed-resource 将图标嵌入可执行文
 cargo test
 ```
 
-目前包含 scanner、treemap、analysis、config 等模块的单元测试，覆盖聚合大小、取消扫描、Treemap 覆盖与无重叠、Top N、筛选、分布聚合、CSV 转义和配置解析。扫描本机真实目录的性能探测测试默认 `#[ignore]`，需要时用 `cargo test perf_probe -- --ignored --nocapture` 运行。
+目前包含 scanner、treemap、analysis、config、platform 等模块的单元测试，覆盖聚合大小、取消扫描、Treemap 覆盖与无重叠、Top N、筛选、分布聚合、CSV 转义、配置解析和平台策略。扫描本机真实目录的性能探测测试默认 `#[ignore]`，需要时用 `cargo test perf_probe -- --ignored --nocapture` 运行。
+
+每次 push 到 `main` / `feature/**` 分支或提 PR 时，`.github/workflows/ci.yml` 会在 **Windows 与 macOS 双平台**并行执行 `cargo check`、`cargo test`、`cargo clippy -D warnings` 和 release 构建；任一平台失败即整条流程失败，保证两个系统的代码始终可用。
 
 ---
 
 ## 发布与自动更新
 
-`.github/workflows/release.yml` 定义了自动发布流程：推送 `v*` 标签（例如 `git tag v0.2.0 && git push origin v0.2.0`）或在 Actions 页面手动触发时，工作流会并行构建三个产物并附加到 GitHub Release：
+发布新版本的标准流程：
 
-- `treesz-<版本>-windows-x64.zip`：便携版 exe，校验 PE 子系统为 GUI（无控制台）
+```bash
+# 1) 确认 Cargo.toml 的 version 已是目标版本，改动已合并并通过 CI
+# 2) 打标签并推送（发布由 GitHub Actions 自动完成）
+git tag v0.2.0
+git push origin v0.2.0
+```
+
+`.github/workflows/release.yml` 的流程：
+
+1. **双平台验证门禁**：先在 Windows 与 macOS 上跑 `check` / `test` / `clippy -D warnings`，全部通过才继续。
+2. **并行构建**：构建 Windows exe（校验 PE 子系统为 GUI、无控制台）与 macOS arm64 / x64 的 `TreeSZ.app`。
+3. **发布**：三个产物附加到 GitHub Release，自动生成 Release Notes。
+
+产物：
+
+- `treesz-<版本>-windows-x64.zip`：便携版 exe
 - `treesz-<版本>-macos-arm64.zip`：Apple Silicon 版 `TreeSZ.app`
 - `treesz-<版本>-macos-x64.zip`：Intel 版 `TreeSZ.app`
 
-应用标题栏的「检查更新」按钮通过 GitHub Releases API 查询最新正式版，与当前版本（`Cargo.toml` 的 `version`）比较；发现新版本时按当前系统 / 架构选取对应 zip，支持一键下载并保存到「下载」目录（Windows 用 Explorer、macOS 用 Finder 定位）。
+在 Actions 页面手动触发（`workflow_dispatch`）只构建产物、不发布，可用于校验打包。应用标题栏的「检查更新」按钮通过 GitHub Releases API 查询最新正式版，与当前版本（`Cargo.toml` 的 `version`）比较；发现新版本时按当前系统 / 架构选取对应 zip，支持一键下载并保存到「下载」目录（Windows 用 Explorer、macOS 用 Finder 定位）。
 
 ---
 

@@ -6,6 +6,7 @@ mod analysis;
 mod config;
 mod format;
 mod logging;
+mod platform;
 mod scanner;
 mod treemap;
 
@@ -2187,11 +2188,7 @@ impl TreeszApp {
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         // macOS traffic lights occupy the left edge of the titlebar; other
         // platforms use the compact padding from the original design.
-        let titlebar_left_padding = if cfg!(target_os = "macos") {
-            px(80.)
-        } else {
-            px(8.)
-        };
+        let titlebar_left_padding = px(platform::titlebar_left_padding());
         // Theme-aware hover/active colors. GPUI's `active()` is the pressed
         // state, so the three window buttons now behave like every other
         // control in both dark and light themes.
@@ -2284,10 +2281,11 @@ impl TreeszApp {
                     // toggles maximize/restore, even over the theme/palette
                     // buttons that sit next to the search box.
                     if event.click_count == 2 {
-                        #[cfg(target_os = "macos")]
-                        window.titlebar_double_click();
-                        #[cfg(not(target_os = "macos"))]
-                        toggle_window_zoom(window);
+                        if platform::uses_native_titlebar_double_click() {
+                            window.titlebar_double_click();
+                        } else {
+                            toggle_window_zoom(window);
+                        }
                         return;
                     }
                     // 标题栏上的文字不应启动文本选择（否则会吞掉拖拽后的鼠标释放）。
@@ -2519,7 +2517,7 @@ impl TreeszApp {
             })
             // macOS uses AppKit's native traffic lights; drawing our own
             // buttons as well would give the window two sets of controls.
-            .when(!cfg!(target_os = "macos"), |this| {
+            .when(!platform::uses_native_traffic_lights(), |this| {
                 this.child(control(
                     "win-min",
                     IconName::WindowMinimize,
@@ -3676,18 +3674,7 @@ fn download_release_to_disk(
 
 /// Open the folder containing a downloaded update package.
 fn reveal_download(path: &Path) {
-    #[cfg(windows)]
-    {
-        let _ = std::process::Command::new("explorer").arg(path).spawn();
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = std::process::Command::new("open").arg("-R").arg(path).spawn();
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        let _ = path;
-    }
+    platform::reveal_in_file_manager(path);
 }
 
 /// GitHub Releases API fields we care about.
@@ -3699,30 +3686,7 @@ struct GithubAsset {
 
 /// Release zip suffix for the platform the binary was built for.
 fn release_asset_suffix() -> &'static str {
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    {
-        "macos-arm64.zip"
-    }
-    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-    {
-        "macos-x64.zip"
-    }
-    #[cfg(all(windows, target_arch = "aarch64"))]
-    {
-        "windows-arm64.zip"
-    }
-    #[cfg(all(windows, target_arch = "x86_64"))]
-    {
-        "windows-x64.zip"
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        "portable.zip"
-    }
-    #[cfg(all(windows, not(any(target_arch = "aarch64", target_arch = "x86_64"))))]
-    {
-        "windows-portable.zip"
-    }
+    platform::release_asset_suffix()
 }
 
 /// Pick the asset matching this OS and CPU, falling back to any zip so an
@@ -4063,53 +4027,30 @@ fn main() {
     logging::init();
     logging::info(format!("启动 TreeSZ v{}", env!("CARGO_PKG_VERSION")));
     application()
-        // On macOS GPUI keeps the process alive after the last window closes.
-        // TreeSZ is a single-window app, so closing it should quit the app.
-        .with_quit_mode(QuitMode::LastWindowClosed)
+        // 各平台遵循自己的窗口管理惯例：macOS 关闭窗口不退出（Cmd+Q 退出），
+        // Windows / Linux 关闭最后一个窗口即退出。策略集中在 platform 层。
+        .with_quit_mode(platform::quit_mode())
         .with_assets(assets::Assets)
         .run(|cx| {
             init(cx);
+            // 注册退出 / 关窗快捷键与系统菜单（仅 macOS 需要显式注册）。
+            platform::register_app_actions(cx);
             let config = Config::load();
             let saved_bounds = Bounds {
                 origin: point(px(config.window_x), px(config.window_y)),
                 size: size(px(config.window_w), px(config.window_h)),
             };
-            // macOS has no persisted "zoomed" bounds; restore via zoom after
-            // the window exists. Windows keeps its native maximized state.
-            #[cfg(target_os = "macos")]
-            let window_bounds = WindowBounds::Windowed(saved_bounds);
-            #[cfg(not(target_os = "macos"))]
-            let window_bounds = if config.window_maximized {
-                WindowBounds::Maximized(saved_bounds)
-            } else {
-                WindowBounds::Windowed(saved_bounds)
-            };
+            // 平台策略：macOS 用 zoom 恢复最大化，其他平台还原原生窗口状态。
+            let window_bounds = platform::initial_window_bounds(saved_bounds, config.window_maximized);
             let restore_maximized = config.window_maximized;
-            // Keep AppKit's standard red/yellow/green buttons on macOS.
-            #[cfg(target_os = "macos")]
-            let traffic_light_position = Some(point(px(9.), px(9.)));
-            #[cfg(not(target_os = "macos"))]
-            let traffic_light_position = None;
             let mut options = WindowOptions {
                 window_bounds: Some(window_bounds),
-                titlebar: Some(TitlebarOptions {
-                    title: None,
-                    appears_transparent: true,
-                    traffic_light_position,
-                }),
+                titlebar: Some(platform::titlebar_options()),
                 ..Default::default()
             };
-            #[cfg(target_os = "macos")]
-            {
-                // We draw and move our own titlebar content; let AppKit know
-                // so it doesn't also claim the area as a system drag region.
-                options.app_owns_titlebar_drag = true;
-            }
+            platform::apply_titlebar_policy(&mut options);
             open_window(options, cx, |window, cx| {
-                #[cfg(target_os = "macos")]
-                if restore_maximized {
-                    window.zoom_window();
-                }
+                platform::restore_window_state(window, restore_maximized);
                 window.set_window_title("TreeSZ · 目录空间分析");
                 cx.new(|cx| TreeszApp::new(window, cx, config))
             })

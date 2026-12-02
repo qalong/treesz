@@ -1,8 +1,9 @@
 name: Release
 
-# Build portable packages for Windows and macOS and attach them to a GitHub
-# Release. Pushing a `v*` tag (e.g. v0.2.0) publishes a new release; manual
-# runs only build the artifacts so packaging can be verified.
+# 发布流程：推送 v* 标签（例如 v0.2.0）或在 Actions 页面手动触发。
+# 发布前先在 Windows 与 macOS 双平台验证代码（check/test/clippy），
+# 全部通过后并行构建两个系统的 release 程序并附加到 GitHub Release。
+# 手动触发只构建产物、不发布，便于校验打包。
 
 on:
   push:
@@ -14,7 +15,39 @@ permissions:
   contents: write
 
 jobs:
+  # 发布门禁：两个平台都要通过验证，publish 才会执行。
+  verify:
+    name: Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - windows-latest
+          - macos-14
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check (all targets)
+        run: cargo check --all-targets
+
+      - name: Test
+        run: cargo test --all-targets
+
+      - name: Clippy (deny warnings)
+        run: cargo clippy --all-targets -- -D warnings
+
   build-windows:
+    needs: verify
     runs-on: windows-latest
     steps:
       - name: Checkout
@@ -56,6 +89,7 @@ jobs:
           if-no-files-found: error
 
   build-macos:
+    needs: verify
     strategy:
       fail-fast: false
       matrix:
