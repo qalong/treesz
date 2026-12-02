@@ -79,10 +79,7 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      - name: Build release
-        run: cargo build --release --target ${{ matrix.target }}
-
-      - name: Package .app bundle
+      - name: Build and package .app bundle
         shell: bash
         run: |
           set -euo pipefail
@@ -90,29 +87,9 @@ jobs:
           if [[ "$version" != v* ]]; then version="dev"; fi
           bundle_version="${version#v}"
 
-          app="dist/TreeSZ.app"
-          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-          cp "target/${{ matrix.target }}/release/treesz" "$app/Contents/MacOS/treesz"
-          cp assets/treesz.icns "$app/Contents/Resources/treesz.icns"
-          cat > "$app/Contents/Info.plist" <<EOF
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
-            <key>CFBundleExecutable</key><string>treesz</string>
-            <key>CFBundleIconFile</key><string>treesz.icns</string>
-            <key>CFBundleIdentifier</key><string>com.qalong.treesz</string>
-            <key>CFBundleName</key><string>TreeSZ</string>
-            <key>CFBundleDisplayName</key><string>TreeSZ</string>
-            <key>CFBundlePackageType</key><string>APPL</string>
-            <key>CFBundleShortVersionString</key><string>$bundle_version</string>
-            <key>CFBundleVersion</key><string>$bundle_version</string>
-            <key>LSMinimumSystemVersion</key><string>12.0</string>
-            <key>NSHighResolutionCapable</key><true/>
-          </dict>
-          </plist>
-          EOF
+          # 本地脚本与 CI 共用同一套打包逻辑（Info.plist / 图标 / 目录结构）。
+          ./scripts/package-macos.sh --target "${{ matrix.target }}" --version "$bundle_version"
+
           cp README.md dist/README.md
           (
             cd dist
