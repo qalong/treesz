@@ -69,24 +69,6 @@ pub fn release_asset_suffix() -> &'static str {
     }
 }
 
-/// 在系统文件管理器中定位到下载文件。
-pub fn reveal_in_file_manager(path: &std::path::Path) {
-    match PLATFORM {
-        Platform::Windows => {
-            let _ = std::process::Command::new("explorer").arg(path).spawn();
-        }
-        Platform::Macos => {
-            let _ = std::process::Command::new("open").arg("-R").arg(path).spawn();
-        }
-        // Linux 桌面环境差异较大：xdg-open 打开目录本身，行为最接近「定位」。
-        Platform::Linux => {
-            if let Some(parent) = path.parent() {
-                let _ = std::process::Command::new("xdg-open").arg(parent).spawn();
-            }
-        }
-    }
-}
-
 /// 标题栏空白处双击是否交给系统原生处理。
 /// macOS 遵循 AppKit 的「双击标题栏」设置；Windows / Linux 由应用自己切换缩放，
 /// 具体实现见 main.rs 的 `toggle_window_zoom`（Windows 用 Win32 以支持还原最大化）。
@@ -169,12 +151,308 @@ pub fn register_app_actions(cx: &mut App) {
 
 gpui_kit::actions!(treesz, [QuitApp, CloseWindow]);
 
+// ===== 自动更新：解压、替换当前应用、重启 =====
+//
+// 运行中的程序无法直接覆盖自身（Windows 锁定 exe，macOS 的 .app 也不宜热替换），
+// 因此统一采用「后台脚本」方案：
+//   1. 后台线程解压更新包到临时目录；
+//   2. 生成平台脚本，脚本先等待当前 PID 退出，再替换应用并重启；
+//   3. 主进程启动脚本（脱离父进程）后调用 cx.quit()；
+//   4. 脚本接管后续替换与重启。
+// 解压与替换都在脚本里执行，主进程只负责准备与触发退出。
+
+/// 更新临时目录（系统 temp 下固定位置，每次准备前重建）。
+fn update_temp_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join("treesz-auto-update")
+}
+
+/// 解压 release zip 到目标目录。使用系统自带工具，避免引入 zip 依赖
+/// （项目要求 `--offline` 构建，本地未缓存 zip crate）。
+fn unpack_release(zip: &std::path::Path, dest: &std::path::Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        // ditto 保留 .app 的资源分支与权限位，比 unzip 更适合应用包。
+        let status = std::process::Command::new("ditto")
+            .args(["-x", "-k"])
+            .arg(zip)
+            .arg(dest)
+            .status()
+            .map_err(|err| format!("无法运行 ditto 解压：{}", err))?;
+        if !status.success() {
+            return Err(format!("解压更新包失败（ditto {:?}）", status.code()));
+        }
+    }
+    #[cfg(windows)]
+    {
+        let zip_str = zip.to_string_lossy().replace('\'', "''");
+        let dest_str = dest.to_string_lossy().replace('\'', "''");
+        let script = format!(
+            "Expand-Archive -LiteralPath '{zip}' -DestinationPath '{dest}' -Force",
+            zip = zip_str,
+            dest = dest_str,
+        );
+        let status = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .status()
+            .map_err(|err| format!("无法运行 PowerShell 解压：{}", err))?;
+        if !status.success() {
+            return Err(format!("解压更新包失败（PowerShell {:?}）", status.code()));
+        }
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        return Err("当前平台暂不支持自动替换，请手动安装".to_string());
+    }
+    let _ = (zip, dest);
+    Ok(())
+}
+
+/// 单引号包裹路径并转义内部单引号，供 sh 脚本安全使用。
+#[cfg(target_os = "macos")]
+fn sh_quote(path: &std::path::Path) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
+}
+
+/// 从可执行文件向上查找 .app 包根目录（Contents/MacOS/treesz → TreeSZ.app）。
+#[cfg(target_os = "macos")]
+fn macos_app_bundle(exe: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut current = exe.parent();
+    while let Some(dir) = current {
+        if dir.extension().and_then(|ext| ext.to_str()) == Some("app") {
+            return Some(dir.to_path_buf());
+        }
+        current = dir.parent();
+    }
+    None
+}
+
+/// macOS 替换整个 .app 包的脚本（发布版）。
+#[cfg(target_os = "macos")]
+fn render_macos_app_script(
+    old_app: &std::path::Path,
+    new_app: &std::path::Path,
+    pid: u32,
+    temp: &std::path::Path,
+) -> String {
+    format!(
+        "#!/bin/sh\n\
+pid={pid}\n\
+old={old}\n\
+new={new}\n\
+tmp={temp}\n\
+while kill -0 \"$pid\" 2>/dev/null; do sleep 0.2; done\n\
+if [ -d \"$old\" ]; then mv \"$old\" \"$old.old\" 2>/dev/null || rm -rf \"$old\"; fi\n\
+if ! mv \"$new\" \"$old\"; then\n\
+  [ -d \"$old.old\" ] && mv \"$old.old\" \"$old\"\n\
+  exit 1\n\
+fi\n\
+[ -d \"$old.old\" ] && rm -rf \"$old.old\"\n\
+xattr -cr \"$old\" 2>/dev/null || true\n\
+open \"$old\"\n\
+rm -rf \"$tmp\"\n\
+rm -f \"$0\"\n",
+        pid = pid,
+        old = sh_quote(old_app),
+        new = sh_quote(new_app),
+        temp = sh_quote(temp),
+    )
+}
+
+/// macOS 仅替换裸二进制的脚本（开发 / 非 .app 运行场景）。
+#[cfg(target_os = "macos")]
+fn render_macos_bin_script(
+    old_bin: &std::path::Path,
+    new_bin: &std::path::Path,
+    pid: u32,
+    temp: &std::path::Path,
+) -> String {
+    format!(
+        "#!/bin/sh\n\
+pid={pid}\n\
+old={old}\n\
+new={new}\n\
+tmp={temp}\n\
+while kill -0 \"$pid\" 2>/dev/null; do sleep 0.2; done\n\
+cp -f \"$new\" \"$old\" || exit 1\n\
+chmod +x \"$old\"\n\
+nohup \"$old\" >/dev/null 2>&1 &\n\
+rm -rf \"$tmp\"\n\
+rm -f \"$0\"\n",
+        pid = pid,
+        old = sh_quote(old_bin),
+        new = sh_quote(new_bin),
+        temp = sh_quote(temp),
+    )
+}
+
+/// Windows 替换 exe 并重启的批处理脚本。等待 PID 退出后用新 exe 覆盖旧 exe。
+#[cfg(windows)]
+fn render_windows_script(
+    old_exe: &std::path::Path,
+    new_exe: &std::path::Path,
+    pid: u32,
+    temp: &std::path::Path,
+) -> String {
+    format!(
+        "@echo off\n\
+set \"PID={pid}\"\n\
+set \"OLD={old}\"\n\
+set \"NEW={new}\"\n\
+set \"TMP={temp}\"\n\
+:wait\n\
+tasklist /FI \"PID eq %PID%\" 2>NUL | findstr /R \".\" >NUL\n\
+if %ERRORLEVEL% EQU 0 (\n\
+  ping -n 2 127.0.0.1 >NUL\n\
+  goto wait\n\
+)\n\
+copy /Y \"%NEW%\" \"%OLD%\" >NUL\n\
+if %ERRORLEVEL% NEQ 0 goto cleanup\n\
+start \"\" \"%OLD%\"\n\
+:cleanup\n\
+rmdir /S /Q \"%TMP%\" 2>NUL\n\
+del /F /Q \"%~f0\" 2>NUL\n",
+        pid = pid,
+        old = old_exe.to_string_lossy(),
+        new = new_exe.to_string_lossy(),
+        temp = temp.to_string_lossy(),
+    )
+}
+
+/// 准备自动更新：解压更新包、生成替换脚本，返回脚本路径。
+/// 调用方随后启动该脚本并退出当前应用。
+pub fn prepare_update(zip: &std::path::Path, pid: u32) -> Result<std::path::PathBuf, String> {
+    let temp = update_temp_dir();
+    if temp.exists() {
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+    std::fs::create_dir_all(&temp)
+        .map_err(|err| format!("无法创建更新临时目录：{}", err))?;
+    unpack_release(zip, &temp)?;
+
+    #[cfg(target_os = "macos")]
+    {
+        let new_app = temp.join("TreeSZ.app");
+        let exe = std::env::current_exe().map_err(|err| format!("无法定位当前程序：{}", err))?;
+        let script_path = std::env::temp_dir().join("treesz-update-install.sh");
+        let script = if let Some(old_app) = macos_app_bundle(&exe) {
+            if !new_app.is_dir() {
+                return Err("更新包中缺少 TreeSZ.app".to_string());
+            }
+            render_macos_app_script(&old_app, &new_app, pid, &temp)
+        } else {
+            let new_bin = new_app.join("Contents/MacOS/treesz");
+            if !new_bin.is_file() {
+                return Err("更新包中缺少可执行文件".to_string());
+            }
+            render_macos_bin_script(&exe, &new_bin, pid, &temp)
+        };
+        std::fs::write(&script_path, script)
+            .map_err(|err| format!("无法写入更新脚本：{}", err))?;
+        Ok(script_path)
+    }
+
+    #[cfg(windows)]
+    {
+        let new_exe = temp.join("treesz.exe");
+        if !new_exe.is_file() {
+            return Err("更新包中缺少 treesz.exe".to_string());
+        }
+        let old_exe = std::env::current_exe().map_err(|err| format!("无法定位当前程序：{}", err))?;
+        let script_path = std::env::temp_dir().join("treesz-update-install.bat");
+        std::fs::write(&script_path, render_windows_script(&old_exe, &new_exe, pid, &temp))
+            .map_err(|err| format!("无法写入更新脚本：{}", err))?;
+        Ok(script_path)
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        Err("当前平台暂不支持自动替换".to_string())
+    }
+}
+
+/// 脱离当前进程启动更新脚本。脚本会自行等待本进程退出后完成替换与重启。
+pub fn launch_update_script(script: &std::path::Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let command = format!("start \"\" \"{}\"", script.to_string_lossy());
+        std::process::Command::new("cmd")
+            .args(["/C", &command])
+            .spawn()
+            .map_err(|err| format!("无法启动更新脚本：{}", err))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("sh")
+            .arg(script)
+            .spawn()
+            .map_err(|err| format!("无法启动更新脚本：{}", err))?;
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = script;
+        return Err("当前平台暂不支持自动替换".to_string());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     // gpui_kit::prelude 导出 `test` 宏；这里只显式导入被测项，
     // 避免 `#[test]` 被解析成 gpui 的宏而递归展开。
-    use super::{Platform, PLATFORM, quit_mode, release_asset_suffix, titlebar_left_padding, uses_native_traffic_lights};
+    use super::{
+        Platform, PLATFORM, quit_mode, release_asset_suffix, titlebar_left_padding,
+        uses_native_traffic_lights,
+    };
     use gpui_kit::QuitMode;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn app_bundle_walks_up_from_executable() {
+        let exe = std::path::Path::new("/Applications/TreeSZ.app/Contents/MacOS/treesz");
+        assert_eq!(
+            super::macos_app_bundle(exe),
+            Some(std::path::PathBuf::from("/Applications/TreeSZ.app"))
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn app_bundle_none_for_plain_binary() {
+        assert_eq!(
+            super::macos_app_bundle(std::path::Path::new("/usr/local/bin/treesz")),
+            None
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_app_script_waits_then_replaces_and_reopens() {
+        let script = super::render_macos_app_script(
+            std::path::Path::new("/Applications/TreeSZ.app"),
+            std::path::Path::new("/tmp/treesz-auto-update/TreeSZ.app"),
+            4242,
+            std::path::Path::new("/tmp/treesz-auto-update"),
+        );
+        assert!(script.contains("kill -0 \"$pid\""));
+        assert!(script.contains("mv \"$new\" \"$old\""));
+        assert!(script.contains("open \"$old\""));
+        assert!(script.contains("pid=4242"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_script_waits_then_copies_and_starts() {
+        let script = super::render_windows_script(
+            std::path::Path::new("C:\\Program Files\\TreeSZ\\treesz.exe"),
+            std::path::Path::new("C:\\Temp\\treesz-auto-update\\treesz.exe"),
+            4242,
+            std::path::Path::new("C:\\Temp\\treesz-auto-update"),
+        );
+        assert!(script.contains("set \"PID=4242\""));
+        assert!(script.contains("tasklist /FI \"PID eq %PID%\""));
+        assert!(script.contains("copy /Y \"%NEW%\" \"%OLD%\""));
+        assert!(script.contains("start \"\" \"%OLD%\""));
+    }
 
     #[test]
     fn quit_mode_matches_platform_convention() {

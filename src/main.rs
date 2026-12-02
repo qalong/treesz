@@ -338,6 +338,8 @@ struct TreeszApp {
     download_task: Option<Task<()>>,
     download_poll_task: Option<Task<()>>,
     downloaded_path: Option<PathBuf>,
+    /// 自动安装任务：下载完成后解压、生成替换脚本并退出应用。
+    install_task: Option<Task<()>>,
     /// Tile currently under the cursor, when its label does not fit.
     hover_tile: Option<TileHint>,
     toast: Option<String>,
@@ -460,6 +462,7 @@ impl TreeszApp {
             download_task: None,
             download_poll_task: None,
             downloaded_path: None,
+            install_task: None,
             hover_tile: None,
             toast: None,
             scan_task: None,
@@ -906,8 +909,9 @@ impl TreeszApp {
         }));
     }
 
-    /// Download the release zip into the user's Downloads folder. The HTTP
-    /// work runs off the UI thread; byte counters are shared via atomics.
+    /// Download the release zip, then automatically unpack it, replace the
+    /// running app via a detached script, and quit so the script can restart
+    /// the new version. The HTTP / unpack work runs off the UI thread.
     fn download_update(&mut self, cx: &mut Context<Self>) {
         let (version, download_url, asset_name) = match self.update_check.as_ref() {
             Some(UpdateCheck::Available { version, download_url, asset_name, .. }) => {
@@ -926,6 +930,7 @@ impl TreeszApp {
         });
         self.download_progress = Some(progress.clone());
         self.downloaded_path = None;
+        self.install_task = None;
         cx.notify();
 
         self.download_task = Some(cx.spawn(async move |this, cx| {
@@ -944,7 +949,8 @@ impl TreeszApp {
                     Ok(path) => {
                         logging::info(format!("更新包已下载：{}", path.display()));
                         view.downloaded_path = Some(path.clone());
-                        view.toast = Some(format!("更新包已保存到：{}", path.display()));
+                        // 下载完成即自动安装：解压 → 替换 → 重启。
+                        view.install_update(&path, cx);
                     }
                     Err(err) => {
                         logging::warn(format!("下载更新失败：{}", err));
@@ -976,6 +982,47 @@ impl TreeszApp {
                 }
             }
         }));
+    }
+
+    /// Unpack the downloaded zip and hand off replacement to a detached
+    /// script, then quit. The script waits for this PID to exit before it
+    /// swaps the app and relaunches it, so no file is ever overwritten while
+    /// still in use.
+    fn install_update(&mut self, zip: &Path, cx: &mut Context<Self>) {
+        let zip = zip.to_path_buf();
+        let pid = std::process::id();
+        logging::info(format!("开始自动安装更新（PID {}）", pid));
+        let task = cx.spawn(async move |this, cx| {
+            let prepared = cx
+                .background_spawn(async move { platform::prepare_update(&zip, pid) })
+                .await;
+            let script = match prepared {
+                Ok(script) => script,
+                Err(err) => {
+                    logging::warn(format!("准备更新失败：{}", err));
+                    let _ = this.update(cx, |view, cx| {
+                        view.toast = Some(format!("自动安装失败：{}", err));
+                        view.install_task = None;
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            if let Err(err) = platform::launch_update_script(&script) {
+                logging::warn(format!("启动更新脚本失败：{}", err));
+                let _ = this.update(cx, |view, cx| {
+                    view.toast = Some(format!("自动安装失败：{}", err));
+                    view.install_task = None;
+                    cx.notify();
+                });
+                return;
+            }
+            logging::info("更新脚本已启动，退出应用以完成替换");
+            // AsyncApp 没有 quit；Context 解引用到 App，在其闭包内退出。
+            let _ = this.update(cx, |_, cx| cx.quit());
+        });
+        self.install_task = Some(task);
+        cx.notify();
     }
 
     fn pick_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2072,7 +2119,10 @@ impl TreeszApp {
             UpdateCheck::Available { version, .. } => (
                 IconName::ArrowUp,
                 "发现新版本",
-                format!("新版本 v{} 已发布，可直接在应用内下载更新包。", version),
+                format!(
+                    "新版本 v{} 已发布。点击「下载并安装」后将自动下载更新包、替换当前程序并重启应用。",
+                    version
+                ),
                 Some("关闭"),
             ),
             UpdateCheck::Error(err) => (
@@ -2083,7 +2133,9 @@ impl TreeszApp {
             ),
         };
 
-        let body = if let Some(progress) = &self.download_progress {
+        let body = if self.install_task.is_some() {
+            "正在安装更新，即将自动重启…".to_string()
+        } else if let Some(progress) = &self.download_progress {
             let done = progress.done.load(Ordering::Relaxed);
             let total = progress.total.load(Ordering::Relaxed);
             if total > 0 {
@@ -2091,15 +2143,13 @@ impl TreeszApp {
             } else {
                 format!("正在下载更新包… {}", human_size(done))
             }
-        } else if let Some(path) = &self.downloaded_path {
-            format!("更新包已保存：\n{}", path.display())
         } else {
             default_body
         };
 
         let can_download = matches!(check, UpdateCheck::Available { .. })
-            && self.download_progress.is_none();
-        let downloaded_path = self.downloaded_path.clone();
+            && self.download_progress.is_none()
+            && self.install_task.is_none();
 
         div()
             .absolute()
@@ -2150,23 +2200,12 @@ impl TreeszApp {
                                         .primary()
                                         .icon(IconName::ArrowDown)
                                         .child(if self.downloaded_path.is_some() {
-                                            "重新下载"
+                                            "重新下载并安装"
                                         } else {
-                                            "下载更新"
+                                            "下载并安装"
                                         })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.download_update(cx);
-                                        })),
-                                )
-                            })
-                            .when_some(downloaded_path, |this, path| {
-                                this.child(
-                                    Button::new("reveal-update")
-                                        .ghost()
-                                        .child("打开文件夹")
-                                        .on_click(cx.listener(move |_, _, _, cx| {
-                                            reveal_download(&path);
-                                            cx.notify();
                                         })),
                                 )
                             })
@@ -2497,24 +2536,8 @@ impl TreeszApp {
                         cx.notify();
                     })),
             )
-            .when_some(self.update_check.as_ref(), |this, check| match check {
-                UpdateCheck::Available { version, .. } => this.child(
-                    Button::new("update-badge")
-                        .primary()
-                        .icon(IconName::ArrowUp)
-                        .child(format!("新版本 v{}", version))
-                        .tooltip("发现新版本，点击查看并下载")
-                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                            window.prevent_default();
-                            cx.stop_propagation();
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.update_modal = true;
-                            cx.notify();
-                        })),
-                ),
-                _ => this,
-            })
+            // 新版本提示只由 check-update 按钮承担（高亮 + tooltip），
+            // 不再额外渲染一个 badge，避免标题栏出现两个相同提示。
             // macOS uses AppKit's native traffic lights; drawing our own
             // buttons as well would give the window two sets of controls.
             .when(!platform::uses_native_traffic_lights(), |this| {
@@ -3670,11 +3693,6 @@ fn download_release_to_disk(
     }
     std::fs::rename(&temp, &dest).map_err(|err| format!("保存下载文件失败：{}", err))?;
     Ok(dest)
-}
-
-/// Open the folder containing a downloaded update package.
-fn reveal_download(path: &Path) {
-    platform::reveal_in_file_manager(path);
 }
 
 /// GitHub Releases API fields we care about.

@@ -12,7 +12,7 @@
 - 鼠标前进 / 后退侧键沿历史快速导航文件夹（返回上次选中的目录）
 - 文件行与 Treemap 色块支持右键菜单（打开、在系统文件管理器中定位、复制路径、属性）
 - 主题切换：跟随系统 / 深色 / 浅色，设置自动保存
-- 标题栏「检查更新」按钮，通过 GitHub Releases 查询新版本
+- 标题栏「检查更新」按钮，通过 GitHub Releases 查询新版本；发现新版本时按钮高亮显示（仅一个提示），点击后「下载并安装」全自动完成下载、解压、替换与重启
 - 扫描前校验目录路径（不存在 / 非文件夹 / 无权限都会明确提示）
 - Treemap 配色：默认「越大越深」，可一键切回原有冷色渐变
 - 暗黑科技风配色、自绘标题栏、无红色系视觉干扰
@@ -135,7 +135,7 @@ src/
 ├── treemap.rs    # Squarify 布局算法
 ├── format.rs     # 体积、数量、日期格式化
 ├── config.rs     # 主题/配色/列宽/面板/窗口/路径设置持久化
-└── platform.rs   # 平台兼容层：退出模式、标题栏/快捷键策略、文件定位、更新包命名
+└── platform.rs   # 平台兼容层：退出模式、标题栏/快捷键策略、自动更新解压替换、更新包命名
 assets/
 ├── treesz.png    # 透明背景应用图标（源文件）
 ├── treesz.ico    # Windows 多尺寸图标（16–256px）
@@ -195,7 +195,9 @@ git push origin v0.2.0
 - `treesz-<版本>-macos-arm64.zip`：Apple Silicon 版 `TreeSZ.app`
 - `treesz-<版本>-macos-x64.zip`：Intel 版 `TreeSZ.app`
 
-在 Actions 页面手动触发（`workflow_dispatch`）只构建产物、不发布，可用于校验打包。应用标题栏的「检查更新」按钮通过 GitHub Releases API 查询最新正式版，与当前版本（`Cargo.toml` 的 `version`）比较；发现新版本时按当前系统 / 架构选取对应 zip，支持一键下载并保存到「下载」目录（Windows 用 Explorer、macOS 用 Finder 定位）。
+在 Actions 页面手动触发（`workflow_dispatch`）只构建产物、不发布，可用于校验打包。应用标题栏的「检查更新」按钮通过 GitHub Releases API 查询最新正式版，与当前版本（`Cargo.toml` 的 `version`）比较；发现新版本时按当前系统 / 架构选取对应 zip。点击「下载并安装」后全自动完成：下载更新包 → 解压 → 生成替换脚本 → 退出当前程序 → 脚本等待进程退出后替换应用并重启（Windows 替换 `treesz.exe`，macOS 替换整个 `TreeSZ.app`）。下载包先写 `.part` 再原子改名，解压在系统临时目录进行；替换脚本用系统自带工具（macOS `ditto`、Windows PowerShell `Expand-Archive`），不引入额外依赖。
+
+自动替换要求当前程序位于可写位置（如 `~/Applications`、`/Applications` 或用户目录）；若因权限等原因失败，界面会提示错误原因，可手动下载 zip 替换。
 
 ---
 
