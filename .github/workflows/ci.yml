@@ -24,7 +24,7 @@ jobs:
       matrix:
         os:
           - windows-latest
-          - macos-14
+          - macos-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
