@@ -122,20 +122,26 @@ jobs:
           bundle_version="${version#v}"
 
           # 本地脚本与 CI 共用同一套打包逻辑（Info.plist / 图标 / 目录结构）。
-          ./scripts/package-macos.sh --target "${{ matrix.target }}" --version "$bundle_version"
+          # --dmg 生成可拖拽安装的 DMG（内含 TreeSZ.app + /Applications 链接）；
+          # zip 仍保留，供应用内自动更新下载解压使用。
+          ./scripts/package-macos.sh --target "${{ matrix.target }}" --version "$bundle_version" --dmg
 
           cp README.md dist/README.md
           (
             cd dist
             zip -qry "../treesz-$version-macos-${{ matrix.arch }}.zip" TreeSZ.app README.md
           )
-          echo "packaged: treesz-$version-macos-${{ matrix.arch }}.zip"
+          # 统一发布件命名：TreeSZ-v<版本>-<架构>.dmg → treesz-<版本>-macos-<架构>.dmg
+          mv "dist/TreeSZ-v$bundle_version-${{ matrix.arch }}.dmg" \
+             "treesz-$version-macos-${{ matrix.arch }}.dmg"
+          echo "packaged:"
+          ls -lh "treesz-$version-macos-${{ matrix.arch }}".{zip,dmg}
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: macos-${{ matrix.arch }}
-          path: treesz-*-macos-${{ matrix.arch }}.zip
+          path: treesz-*-macos-${{ matrix.arch }}.*
           if-no-files-found: error
 
   publish:
@@ -155,7 +161,9 @@ jobs:
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          files: artifacts/treesz-*.zip
+          files: |
+            artifacts/treesz-*.zip
+            artifacts/treesz-*.dmg
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

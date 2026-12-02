@@ -8,6 +8,7 @@
 # 用法（在仓库根目录执行）：
 #   ./scripts/package-macos.sh                 # 打包当前架构 → dist/TreeSZ.app
 #   ./scripts/package-macos.sh --run           # 打包后用 open 启动（无控制台）
+#   ./scripts/package-macos.sh --dmg           # 额外生成可拖拽安装的 DMG
 #   ./scripts/package-macos.sh --target aarch64-apple-darwin
 #   ./scripts/package-macos.sh --target x86_64-apple-darwin
 set -euo pipefail
@@ -22,6 +23,7 @@ fi
 
 target=""
 run_app=0
+build_dmg=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --target)
@@ -33,13 +35,17 @@ while [[ $# -gt 0 ]]; do
       run_app=1
       shift
       ;;
+    --dmg)
+      build_dmg=1
+      shift
+      ;;
     --version)
       version="${2:-}"
       [[ -n "$version" ]] || { echo "--version 缺少参数" >&2; exit 1; }
       shift 2
       ;;
     -h|--help)
-      sed -n '2,10p' "$0"
+      sed -n '2,11p' "$0"
       exit 0
       ;;
     *)
@@ -99,6 +105,19 @@ cat > "$app/Contents/Info.plist" <<EOF
 EOF
 plutil -lint "$app/Contents/Info.plist"
 echo "==> 完成: $app"
+
+if [[ "$build_dmg" -eq 1 ]]; then
+  dmg="dist/TreeSZ-v$version-$arch.dmg"
+  staging="$(mktemp -d "${TMPDIR:-/tmp}/treesz-dmg.XXXXXX")"
+  trap 'rm -rf "$staging"' EXIT
+  echo "==> 生成可拖拽安装的 DMG: $dmg"
+  cp -R "$app" "$staging/TreeSZ.app"
+  # Finder 中显示「Applications」文件夹图标，用户把 TreeSZ.app 拖上去即完成安装。
+  ln -s /Applications "$staging/Applications"
+  rm -f "$dmg"
+  hdiutil create -volname "TreeSZ" -srcfolder "$staging" -ov -format UDZO "$dmg"
+  echo "==> 完成: $dmg"
+fi
 
 if [[ "$run_app" -eq 1 ]]; then
   echo "==> 通过 LaunchServices 启动（不弹控制台）"

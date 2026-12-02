@@ -80,6 +80,8 @@ cargo build --release
 ./scripts/package-macos.sh --run
 # 只打包、不启动：
 ./scripts/package-macos.sh
+# 生成可拖拽安装的 DMG（内含 TreeSZ.app + Applications 快捷方式）：
+./scripts/package-macos.sh --dmg
 # 交叉打包 Intel 版（在 Apple Silicon 上）：
 ./scripts/package-macos.sh --target x86_64-apple-darwin
 ```
@@ -93,7 +95,7 @@ cargo run
 cargo test
 ```
 
-Release 配置使用 `opt-level = "s"`、`thin LTO`、`panic = "abort"` 和 `strip = "symbols"`，产物体积约 13 MB（Windows x86_64，实际大小随工具链版本变化）。CI 会分别打包 `windows-x64.zip`、`macos-arm64.zip` 和 `macos-x64.zip`；macOS 包内为可直接拖入「应用程序」的 `TreeSZ.app`。
+Release 配置使用 `opt-level = "s"`、`thin LTO`、`panic = "abort"` 和 `strip = "symbols"`，产物体积约 13 MB（Windows x86_64，实际大小随工具链版本变化）。CI 会分别打包 `windows-x64.zip`，以及 macOS 两种架构的 DMG 安装包与 zip 更新包。DMG 打开后把 `TreeSZ.app` 拖到「应用程序」图标即可安装；zip 包供应用内自动更新下载解压使用。
 
 ---
 
@@ -186,18 +188,19 @@ git push origin v0.2.0
 `.github/workflows/release.yml` 的流程：
 
 1. **双平台验证门禁**：先在 Windows 与 macOS 上跑 `check` / `test` / `clippy -D warnings`，全部通过才继续。
-2. **并行构建**：构建 Windows exe（校验 PE 子系统为 GUI、无控制台）与 macOS arm64 / x64 的 `TreeSZ.app`。
-3. **发布**：三个产物附加到 GitHub Release，自动生成 Release Notes。
+2. **并行构建**：构建 Windows exe（校验 PE 子系统为 GUI、无控制台）与 macOS arm64 / x64 的 `TreeSZ.app`，macOS 同时生成 DMG 安装包与 zip 更新包。
+3. **发布**：所有产物附加到 GitHub Release，自动生成 Release Notes。
 
 产物：
 
 - `treesz-<版本>-windows-x64.zip`：便携版 exe
-- `treesz-<版本>-macos-arm64.zip`：Apple Silicon 版 `TreeSZ.app`
-- `treesz-<版本>-macos-x64.zip`：Intel 版 `TreeSZ.app`
+- `treesz-<版本>-macos-arm64.dmg`：Apple Silicon 版安装包，双击打开后拖拽 `TreeSZ.app` 到「应用程序」安装
+- `treesz-<版本>-macos-x64.dmg`：Intel 版安装包，拖拽安装同上
+- `treesz-<版本>-macos-arm64.zip` / `treesz-<版本>-macos-x64.zip`：对应架构的 `TreeSZ.app`，供应用内自动更新使用，一般用户无需下载
 
 在 Actions 页面手动触发（`workflow_dispatch`）只构建产物、不发布，可用于校验打包。应用标题栏的「检查更新」按钮通过 GitHub Releases API 查询最新正式版，与当前版本（`Cargo.toml` 的 `version`）比较；发现新版本时按当前系统 / 架构选取对应 zip。点击「下载并安装」后全自动完成：下载更新包 → 解压 → 生成替换脚本 → 退出当前程序 → 脚本等待进程退出后替换应用并重启（Windows 替换 `treesz.exe`，macOS 替换整个 `TreeSZ.app`）。下载包先写 `.part` 再原子改名，解压在系统临时目录进行；替换脚本用系统自带工具（macOS `ditto`、Windows PowerShell `Expand-Archive`），不引入额外依赖。
 
-自动替换要求当前程序位于可写位置（如 `~/Applications`、`/Applications` 或用户目录）；若因权限等原因失败，界面会提示错误原因，可手动下载 zip 替换。
+自动替换要求当前程序位于可写位置（如 `~/Applications`、`/Applications` 或用户目录）；若因权限等原因失败，界面会提示错误原因，此时可手动下载对应平台的 DMG（macOS，拖拽安装）或 zip（Windows，解压替换）处理。
 
 ---
 
