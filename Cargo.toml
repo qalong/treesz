@@ -1,6 +1,6 @@
 [package]
 name = "treesz"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2024"
 description = "TreeSZ - a fast, compact directory size analyzer built with Rust and GPUI"
 repository = "https://github.com/qalong/treesz"
