@@ -64,7 +64,8 @@ pub fn release_asset_suffix() -> &'static str {
         (Platform::Windows, "aarch64") => "windows-arm64.zip",
         (Platform::Windows, "x86_64") => "windows-x64.zip",
         (Platform::Windows, _) => "windows-portable.zip",
-        (Platform::Linux, _) => "portable.zip",
+        (Platform::Linux, "x86_64") => "linux-x64.zip",
+        (Platform::Linux, _) => "linux-portable.zip",
         (Platform::Macos, _) => "macos-portable.zip",
     }
 }
@@ -199,16 +200,26 @@ fn unpack_release(zip: &std::path::Path, dest: &std::path::Path) -> Result<(), S
             return Err(format!("解压更新包失败（PowerShell {:?}）", status.code()));
         }
     }
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
     {
-        return Err("当前平台暂不支持自动替换，请手动安装".to_string());
+        // Linux 桌面普遍自带 unzip；用 -o 静默覆盖旧文件。
+        let status = std::process::Command::new("unzip")
+            .arg("-o")
+            .arg(zip)
+            .arg("-d")
+            .arg(dest)
+            .status()
+            .map_err(|err| format!("无法运行 unzip 解压：{}", err))?;
+        if !status.success() {
+            return Err(format!("解压更新包失败（unzip {:?}）", status.code()));
+        }
     }
     let _ = (zip, dest);
     Ok(())
 }
 
-/// 单引号包裹路径并转义内部单引号，供 sh 脚本安全使用。
-#[cfg(target_os = "macos")]
+/// 单引号包裹路径并转义内部单引号，供 sh 脚本安全使用（macOS / Linux）。
+#[cfg(not(windows))]
 fn sh_quote(path: &std::path::Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
 }
@@ -261,6 +272,33 @@ rm -f \"$0\"\n",
 /// macOS 仅替换裸二进制的脚本（开发 / 非 .app 运行场景）。
 #[cfg(target_os = "macos")]
 fn render_macos_bin_script(
+    old_bin: &std::path::Path,
+    new_bin: &std::path::Path,
+    pid: u32,
+    temp: &std::path::Path,
+) -> String {
+    format!(
+        "#!/bin/sh\n\
+pid={pid}\n\
+old={old}\n\
+new={new}\n\
+tmp={temp}\n\
+while kill -0 \"$pid\" 2>/dev/null; do sleep 0.2; done\n\
+cp -f \"$new\" \"$old\" || exit 1\n\
+chmod +x \"$old\"\n\
+nohup \"$old\" >/dev/null 2>&1 &\n\
+rm -rf \"$tmp\"\n\
+rm -f \"$0\"\n",
+        pid = pid,
+        old = sh_quote(old_bin),
+        new = sh_quote(new_bin),
+        temp = sh_quote(temp),
+    )
+}
+
+/// Linux 替换裸二进制并重启的 sh 脚本。等待 PID 退出后覆盖并后台重启。
+#[cfg(all(not(target_os = "macos"), not(windows)))]
+fn render_linux_script(
     old_bin: &std::path::Path,
     new_bin: &std::path::Path,
     pid: u32,
@@ -364,9 +402,17 @@ pub fn prepare_update(zip: &std::path::Path, pid: u32) -> Result<std::path::Path
         Ok(script_path)
     }
 
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
     {
-        Err("当前平台暂不支持自动替换".to_string())
+        let new_bin = temp.join("treesz");
+        if !new_bin.is_file() {
+            return Err("更新包中缺少 treesz 可执行文件".to_string());
+        }
+        let old_bin = std::env::current_exe().map_err(|err| format!("无法定位当前程序：{}", err))?;
+        let script_path = std::env::temp_dir().join("treesz-update-install.sh");
+        std::fs::write(&script_path, render_linux_script(&old_bin, &new_bin, pid, &temp))
+            .map_err(|err| format!("无法写入更新脚本：{}", err))?;
+        Ok(script_path)
     }
 }
 
@@ -380,17 +426,12 @@ pub fn launch_update_script(script: &std::path::Path) -> Result<(), String> {
             .spawn()
             .map_err(|err| format!("无法启动更新脚本：{}", err))?;
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(not(windows))]
     {
         std::process::Command::new("sh")
             .arg(script)
             .spawn()
             .map_err(|err| format!("无法启动更新脚本：{}", err))?;
-    }
-    #[cfg(not(any(target_os = "macos", windows)))]
-    {
-        let _ = script;
-        return Err("当前平台暂不支持自动替换".to_string());
     }
     Ok(())
 }
@@ -454,6 +495,22 @@ mod tests {
         assert!(script.contains("start \"\" \"%OLD%\""));
     }
 
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
+    #[test]
+    fn linux_script_waits_then_copies_and_restarts() {
+        let script = super::render_linux_script(
+            std::path::Path::new("/usr/local/bin/treesz"),
+            std::path::Path::new("/tmp/treesz-auto-update/treesz"),
+            4242,
+            std::path::Path::new("/tmp/treesz-auto-update"),
+        );
+        assert!(script.contains("kill -0 \"$pid\""));
+        assert!(script.contains("cp -f \"$new\" \"$old\""));
+        assert!(script.contains("chmod +x \"$old\""));
+        assert!(script.contains("nohup \"$old\""));
+        assert!(script.contains("pid=4242"));
+    }
+
     #[test]
     fn quit_mode_matches_platform_convention() {
         match PLATFORM {
@@ -481,7 +538,7 @@ mod tests {
         match PLATFORM {
             Platform::Macos => assert!(suffix.starts_with("macos-")),
             Platform::Windows => assert!(suffix.starts_with("windows-")),
-            Platform::Linux => assert_eq!(suffix, "portable.zip"),
+            Platform::Linux => assert_eq!(suffix, "linux-x64.zip"),
         }
     }
 

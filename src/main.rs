@@ -1807,7 +1807,15 @@ impl Render for TreeszApp {
                     .child(match &self.toast {
                         Some(text) => div().text_color(accent()).child(text.clone()),
                         None => div().child(""),
-                    }),
+                    })
+                    // 当前版本常驻右下角，弱色显示不抢焦点。
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .pl_3()
+                            .text_color(ink_faint())
+                            .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
+                    ),
             )
             .when(is_empty, |this| {
                 this.child(

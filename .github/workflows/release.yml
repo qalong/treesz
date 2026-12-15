@@ -1,8 +1,8 @@
 name: Release
 
-# 发布流程：推送 v* 标签（例如 v0.2.0）或在 Actions 页面手动触发。
-# 发布前先在 Windows 与 macOS 双平台验证代码（check/test/clippy），
-# 全部通过后并行构建两个系统的 release 程序并附加到 GitHub Release。
+# 发布流程：推送 v* 标签（例如 v0.3.0）或在 Actions 页面手动触发。
+# 发布前先在 Windows / macOS / Linux 三平台验证代码（check/test/clippy），
+# 全部通过后并行构建三个系统的 release 程序并附加到 GitHub Release。
 # 手动触发只构建产物、不发布，便于校验打包。
 
 on:
@@ -25,9 +25,19 @@ jobs:
         os:
           - windows-latest
           - macos-latest
+          - ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Install system dependencies for GPUI (Linux only)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libxkbcommon-dev libwayland-dev libx11-dev \
+            libfontconfig1-dev libfreetype6-dev libssl-dev \
+            pkg-config cmake libudev-dev unzip
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -88,6 +98,51 @@ jobs:
           path: treesz-*-windows-x64.zip
           if-no-files-found: error
 
+  build-linux:
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies for GPUI
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libxkbcommon-dev libwayland-dev libx11-dev \
+            libfontconfig1-dev libfreetype6-dev libssl-dev \
+            pkg-config cmake libudev-dev zip
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release
+        run: cargo build --release
+
+      - name: Verify ELF binary
+        run: |
+          file target/release/treesz
+          file target/release/treesz | grep -q ELF || { echo "Not an ELF binary"; exit 1; }
+
+      - name: Package portable zip
+        run: |
+          version="${{ github.ref_name }}"
+          if [[ "$version" != v* ]]; then version="dev"; fi
+          mkdir -p dist
+          cp target/release/treesz dist/treesz
+          cp README.md dist/README.md
+          (cd dist && zip -qry "../treesz-$version-linux-x64.zip" treesz README.md)
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-x64
+          path: treesz-*-linux-x64.zip
+          if-no-files-found: error
+
   build-macos:
     needs: verify
     strategy:
@@ -145,7 +200,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [build-windows, build-macos]
+    needs: [build-windows, build-linux, build-macos]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
