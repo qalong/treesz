@@ -23,6 +23,12 @@
 
 ![TreeSZ 主界面：左侧目录树 + 右侧 Treemap 面积图](assets/screenshot.png)
 
+## 演示视频
+
+<video src="assets/intro.mp4" controls width="100%" poster="assets/screenshot.png"></video>
+
+> GitHub 仓库首页不内联播放视频，点击 [观看 / 下载介绍视频](assets/intro.mp4) 即可在文件页面播放（约 28 秒，H.264 / AAC）。
+
 ---
 
 ## 功能一览
@@ -139,9 +145,11 @@ src/
 ├── config.rs     # 主题/配色/列宽/面板/窗口/路径设置持久化
 └── platform.rs   # 平台兼容层：退出模式、标题栏/快捷键策略、自动更新解压替换、更新包命名
 assets/
-├── treesz.png    # 透明背景应用图标（源文件）
-├── treesz.ico    # Windows 多尺寸图标（16–256px）
-└── treesz.icns   # macOS 应用包图标
+├── treesz.png      # 透明背景应用图标（源文件）
+├── treesz.ico      # Windows 多尺寸图标（16–256px）
+├── treesz.icns     # macOS 应用包图标
+├── screenshot.png  # README 界面截图
+└── intro.mp4       # README 演示视频
 scripts/
 └── package-macos.sh  # 把 release 二进制打包成 TreeSZ.app（可 --run 直接启动）
 build.rs          # Windows 下通过 embed-resource 将图标嵌入可执行文件
