@@ -25,9 +25,9 @@
 
 ## 演示视频
 
-<video src="assets/intro.mp4" controls width="100%" poster="assets/screenshot.png"></video>
+https://github.com/user-attachments/assets/51a77869-da20-4645-824e-da83630ef8d6
 
-> GitHub 仓库首页不内联播放视频，点击 [观看 / 下载介绍视频](assets/intro.mp4) 即可在文件页面播放（约 28 秒，H.264 / AAC）。
+> 约 28 秒，H.264 / AAC。上面的 GitHub 附件链接会在仓库页面自动渲染为播放器；仓库内另保留源文件 [assets/intro.mp4](assets/intro.mp4)（2 MB），便于离线查看或自行替换。
 
 ---
 
