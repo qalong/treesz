@@ -11,7 +11,7 @@
 - Release profile：`opt-level="s"`、thin LTO、`panic="abort"`、`strip=symbols`；产物约 14 MB、Windows GUI 子系统无控制台。
 - **平台层**：`src/platform.rs` 统一封装三端差异（退出策略、标题栏、窗口拖拽/缩放、文件管理器定位、更新包后缀）。`Platform::current()` 编译期决议；新增平台同步这里 + `release.yml` 资产名。勿启用 `gpui-fast`（Windows 专用）。
 - **资产命名**：`treesz-v<版本>-windows-x64.zip` / `-macos-arm64.zip` / `-macos-x64.zip` / `-linux-x64.zip`；macOS 另有可拖拽 DMG。改为新平台时同步 `platform::release_asset_suffix()` 的测试断言。
-- **Linux 编译依赖**：`libxkbcommon-dev libwayland-dev libx11-dev libfontconfig1-dev libfreetype6-dev libssl-dev pkg-config cmake libudev-dev unzip`（CI 已配置，本地实测需装）。
+- **Linux 编译依赖**：`libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev libfontconfig1-dev libfreetype6-dev libssl-dev pkg-config cmake libudev-dev unzip`（CI 已配置，本地实测需装）。缺 `libxkbcommon-x11-dev` 会导致链接报 `unable to find library -lxkbcommon-x11`。
 
 ## 目录结构
 
