@@ -91,24 +91,23 @@ fn tone_for(size: u64, total: u64) -> f32 {
     (1.0 + ratio.log10() / 5.0).clamp(0.0, 1.0) as f32
 }
 
-fn collect_files<'a>(node: &'a FsNode, out: &mut Vec<&'a FsNode>) {
-    if !node.is_dir {
-        out.push(node);
-    }
-    for child in &node.children {
-        collect_files(child, out);
-    }
+// Keep one iterator per directory level, including for very wide directories.
+pub(crate) fn all_files(root: &FsNode) -> impl Iterator<Item = &FsNode> {
+    let mut stack = vec![std::slice::from_ref(root).iter()];
+    std::iter::from_fn(move || loop {
+        match stack.last_mut()?.next() {
+            Some(node) if node.is_dir => stack.push(node.children.iter()),
+            Some(node) => return Some(node),
+            None => {
+                stack.pop();
+            }
+        }
+    })
 }
-
-fn all_files(root: &FsNode) -> Vec<&FsNode> {
-    let mut files = Vec::new();
-    collect_files(root, &mut files);
-    files
-}
-
 /// A bounded candidate for the Top-N heap. `Ord` is inverted so the largest
 /// element is the *worst* candidate (smallest file, then lexically last path).
 struct TopCandidate<'a> {
+    idle_days: u64,
     node: &'a FsNode,
 }
 
@@ -141,35 +140,38 @@ impl PartialOrd for TopCandidate<'_> {
 /// Uses a bounded max-heap of size N instead of sorting every file in the
 /// tree: O(files × log N) with no huge temporary vector of references.
 pub fn top_files(root: &FsNode, n: usize, total: u64) -> Vec<FileEntry> {
+    ranked_files(root, n, total, |_| Some(0))
+}
+
+fn ranked_files(
+    root: &FsNode,
+    n: usize,
+    total: u64,
+    idle: impl Fn(&FsNode) -> Option<u64>,
+) -> Vec<FileEntry> {
     let limit = n.min(MAX_ROWS);
     if limit == 0 {
         return Vec::new();
     }
-    let mut heap: BinaryHeap<TopCandidate<'_>> = BinaryHeap::with_capacity(limit);
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        if !node.is_dir {
-            let candidate = TopCandidate { node };
-            if heap.len() < limit {
-                heap.push(candidate);
-            } else if let Some(worst) = heap.peek()
-                && candidate < *worst
-            {
-                heap.pop();
-                heap.push(candidate);
-            }
+    let mut heap = BinaryHeap::with_capacity(limit);
+    for node in all_files(root) {
+        let Some(idle_days) = idle(node) else {
+            continue;
+        };
+        let candidate = TopCandidate { node, idle_days };
+        if heap.len() < limit {
+            heap.push(candidate);
+        } else if let Some(mut worst) = heap.peek_mut()
+            && candidate < *worst
+        {
+            *worst = candidate;
         }
-        stack.extend(node.children.iter());
     }
-
-    let mut files: Vec<&FsNode> = heap.into_iter().map(|candidate| candidate.node).collect();
-    files.sort_unstable_by(|a, b| b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path)));
-    files
+    heap.into_sorted_vec()
         .into_iter()
-        .map(|node| FileEntry::new(node, total, 0))
+        .map(|c| FileEntry::new(c.node, total, c.idle_days))
         .collect()
 }
-
 /// Files that are both large enough and untouched for long enough.
 ///
 /// `use_accessed` picks the last-accessed time when available, falling back to
@@ -177,44 +179,25 @@ pub fn top_files(root: &FsNode, n: usize, total: u64) -> Vec<FileEntry> {
 /// useful because NTFS may not update atime on every read.
 pub fn old_files(root: &FsNode, filter: &OldFilter, total: u64, now: SystemTime) -> Vec<FileEntry> {
     let idle = Duration::from_secs(filter.idle_days.saturating_mul(DAY));
-    // Keep the elapsed time alongside each node so callers do not have to walk
-    // the tree again just to render the "idle days" column.
-    let mut files: Vec<(&FsNode, u64)> = all_files(root)
-        .into_iter()
-        .filter_map(|node| {
-            if node.size < filter.min_size {
-                return None;
-            }
-            let stamp = if filter.use_accessed {
-                node.accessed.or(node.modified)
-            } else {
-                node.modified
-            };
-            let stamp = stamp?;
-            // A future timestamp means "touched just now", never old.
-            let elapsed = now.duration_since(stamp).unwrap_or_default();
-            if elapsed >= idle {
-                Some((node, elapsed.as_secs() / DAY))
-            } else {
-                None
-            }
-        })
-        .collect();
-    files.sort_unstable_by_key(|(node, _)| std::cmp::Reverse(node.size));
-    files
-        .into_iter()
-        .take(MAX_ROWS)
-        .map(|(node, idle_days)| FileEntry::new(node, total, idle_days))
-        .collect()
+    ranked_files(root, MAX_ROWS, total, |node| {
+        if node.size < filter.min_size {
+            return None;
+        }
+        let stamp = if filter.use_accessed {
+            node.accessed.or(node.modified)
+        } else {
+            node.modified
+        }?;
+        let elapsed = now.duration_since(stamp).unwrap_or_default();
+        (elapsed >= idle).then_some(elapsed.as_secs() / DAY)
+    })
 }
 
-/// (files with atime, total files) — used to warn when atime is unreliable.
 pub fn access_time_coverage(root: &FsNode) -> (u64, u64) {
-    let files = all_files(root);
-    let with_atime = files.iter().filter(|node| node.accessed.is_some()).count() as u64;
-    (with_atime, files.len() as u64)
+    all_files(root).fold((0, 0), |(covered, count), node| {
+        (covered + u64::from(node.accessed.is_some()), count + 1)
+    })
 }
-
 /// Aggregate by file extension, largest first.
 pub fn by_extension(root: &FsNode, total: u64) -> Vec<ExtensionStat> {
     let mut map: HashMap<String, (u64, u64)> = HashMap::new();
@@ -305,7 +288,7 @@ mod tests {
             accessed: accessed_days_ago.map(|days| now - Duration::from_secs(days * DAY)),
             created: None,
             is_dir: false,
-            children: Vec::new(),
+            children: Default::default(),
             failed: false,
         }
     }
@@ -321,18 +304,68 @@ mod tests {
             accessed: None,
             created: None,
             is_dir: true,
-            children: Vec::new(),
+            children: Default::default(),
             failed: false,
         };
-        root.children = vec![
+        root.children = std::sync::Arc::from([
             file("a.iso", 500, 400, Some(300)),
             file("b.txt", 200, 200, Some(10)),
             file("c.ISO", 100, 30, Some(1)),
             file("noext", 50, 3, None),
-        ];
+        ]);
         root.size = 850;
         root.files = 4;
         root
+    }
+
+    #[test]
+    fn nested_files_resume_after_empty_directories() {
+        let mut root = tree();
+        let mut empty = tree();
+        empty.children = Default::default();
+        root.children = std::sync::Arc::from([tree(), empty, file("last.iso", 600, 400, None)]);
+        assert_eq!(access_time_coverage(&root), (3, 5));
+        assert_eq!(top_files(&root, 1, 1450)[0].name, "last.iso");
+        assert_eq!(all_files(&root.children[2]).count(), 1);
+    }
+
+    #[test]
+    fn old_files_break_ties_by_path_at_limit() {
+        let mut root = tree();
+        root.children = (0..MAX_ROWS + 10).rev()
+            .map(|i| file(&format!("{i:04}.log"), 42, 100, None)).collect();
+        let filter = OldFilter { min_size: 42, idle_days: 30, use_accessed: true };
+        let rows = old_files(&root, &filter, 42 * 410, SystemTime::now());
+        assert_eq!(rows.len(), MAX_ROWS);
+        assert_eq!(rows[0].name, "0000.log");
+        assert_eq!(rows[MAX_ROWS - 1].name, format!("{:04}.log", MAX_ROWS - 1));
+    }
+
+    #[test]
+    #[ignore = "large synthetic in-memory tree"]
+    fn scale_probe() {
+        let count: u64 = std::env::var("TREESZ_BENCH_FILES")
+            .map_or(1_000_000, |s| s.parse().unwrap());
+        assert!((100_000..=5_000_000).contains(&count));
+        let mut root = tree();
+        root.children = (1..=count)
+            .map(|i| file(&format!("item-{i:07}.log"), i, 100, None)).collect();
+        root.files = count;
+        root.size = count * (count + 1) / 2;
+        let start = std::time::Instant::now();
+        assert_eq!(access_time_coverage(&root), (0, count));
+        let top = top_files(&root, 50, root.size);
+        assert_eq!(top[0].size, count);
+        assert_eq!(top[49].size, count - 49);
+        let filter = OldFilter { min_size: 0, idle_days: 30, use_accessed: true };
+        let old = old_files(&root, &filter, root.size, SystemTime::now());
+        assert_eq!(old.len(), MAX_ROWS);
+        assert_eq!(old[MAX_ROWS - 1].size, count - MAX_ROWS as u64 + 1);
+        let stats = by_extension(&root, root.size);
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].bytes, root.size);
+        assert_eq!(stats[0].files, count);
+        println!("files={count} node_bytes={} analysis={:?}", std::mem::size_of::<FsNode>(), start.elapsed());
     }
 
     #[test]

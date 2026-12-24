@@ -3,7 +3,24 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod analysis;
+mod backend;
+mod integrity;
+mod monitor;
+mod tools_ui;
+mod insights;
+mod snapshot;
+use backend::{FsBackend,Source};
+mod allocation;
+mod table_job;
 mod config;
+mod home;
+mod properties;
+mod volumes;
+mod exclusions;
+mod refresh;
+mod refresh_ui;
+mod recycle;
+mod file_actions;
 mod format;
 mod logging;
 mod platform;
@@ -29,6 +46,7 @@ use gpui_kit::{ClipboardItem, InteractiveElement, StatefulInteractiveElement, We
 #[cfg(windows)]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use scanner::{FsNode, ScanHandle};
+use tools_ui::Page;
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -37,14 +55,31 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 use treemap::{squarify, Tile, TreemapItem};
 
-/// Beyond this many rows the DOM cost of a file list dwarfs any data work.
-/// A note row is appended so the truncation is visible to the user.
-const MAX_TREE_ROWS: usize = 1500;
+
+assets::icon_assets!(NavigationIcons, [
+    Activity, Clock, Split, List, LayoutGrid, Cloud, Layers, Save, Files,
+    Download, FileDown, X, BookMarked, Trash, Star, Locate
+]);
+struct UiAssets;
+impl AssetSource for UiAssets {
+    fn load(&self, path:&str)->gpui_kit::Result<Option<std::borrow::Cow<'static,[u8]>>> {
+        match NavigationIcons.load(path)? {
+            Some(bytes)=>Ok(Some(bytes)),
+            None=>assets::Assets.load(path),
+        }
+    }
+    fn list(&self, path:&str)->gpui_kit::Result<Vec<SharedString>> {
+        let mut paths=assets::Assets.list(path)?;
+        paths.extend(NavigationIcons.list(path)?);
+        Ok(paths)
+    }
+}
 
 const ROW_HEIGHT: f32 = 26.0;
 const INDENT: f32 = 14.0;
 /// Width of a thin drag strip drawn between table columns.
 const COL_GRIP: f32 = 6.0;
+const NAME_MIN: f32 = 184.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SortKey {
@@ -81,6 +116,21 @@ enum PanelTab {
 }
 
 impl PanelTab {
+    fn columns(self) -> &'static [ColumnId] {
+        use ColumnId::*;
+        match self {
+            Self::Tree => &[Size, Ratio, Count, Date, Type, Created, Accessed],
+            Self::TopFiles | Self::OldFiles => &[Size, Ratio, Date, Type, Created, Accessed],
+            Self::Distribution => &[Count, Size, Ratio],
+        }
+    }
+
+    fn table_min(self, visible: u32, width: impl Fn(ColumnId) -> f32) -> f32 {
+        self.columns().iter().copied()
+            .filter(|&column| visible & (1 << column as u32) != 0)
+            .fold(NAME_MIN, |sum, column| sum + column.compact(self, width(column)) + COL_GRIP)
+    }
+
     fn label(&self) -> &'static str {
         match self {
             PanelTab::Tree => "目录",
@@ -121,6 +171,18 @@ enum ColumnId {
 }
 
 impl ColumnId {
+    // Automatic compression does not write back to the user's preferred widths.
+    fn compact(self, tab: PanelTab, preferred: f32) -> f32 {
+        preferred.min(match self {
+            Self::Size => 78.,
+            Self::Ratio => 100.,
+            Self::Count => 58.,
+            Self::Date if tab == PanelTab::OldFiles => 140.,
+            Self::Date | Self::Created | Self::Accessed => 94.,
+            Self::Type => 64.,
+        })
+    }
+
     fn bounds(self) -> std::ops::Range<f32> {
         match self {
             ColumnId::Size => 60.0..260.0,
@@ -145,17 +207,6 @@ impl ColumnId {
         }
     }
 
-    fn all() -> [ColumnId; 7] {
-        [
-            ColumnId::Size,
-            ColumnId::Ratio,
-            ColumnId::Count,
-            ColumnId::Date,
-            ColumnId::Type,
-            ColumnId::Created,
-            ColumnId::Accessed,
-        ]
-    }
 }
 
 /// Value carried by a column-header drag gesture.
@@ -205,8 +256,6 @@ struct Row {
     ratio: f64,
     tone: f32,
     failed: bool,
-    /// Informational row (e.g. "showing first N entries"), not a real file.
-    note: bool,
 }
 
 #[derive(Clone)]
@@ -240,6 +289,7 @@ enum UpdateCheck {
         download_url: String,
         /// Release asset filename, also used as the downloaded file name.
         asset_name: String,
+        digest:String,
     },
     Error(String),
 }
@@ -260,7 +310,7 @@ enum AnalysisData {
 
 #[derive(Clone)]
 struct ViewData {
-    analysis: AnalysisData,
+    analysis: Arc<AnalysisData>,
     tiles: Vec<(TreemapNodeInfo, Tile)>,
 }
 
@@ -269,6 +319,7 @@ struct ViewData {
 /// time, so clicking a file never rebuilds the table.
 #[derive(Clone, PartialEq)]
 struct AnalysisKey {
+    parent_ratio: bool,
     root_generation: u64,
     panel_tab: PanelTab,
     filter: String,
@@ -290,8 +341,11 @@ struct TilesKey {
 }
 
 struct TreeszApp {
+    tools: tools_ui::Tools,
     path_input: Entity<InputState>,
     filter_input: Entity<InputState>,
+    exclusions_input: Entity<InputState>,
+    edit_exclusions: bool,
     root: Option<Arc<FsNode>>,
     root_path: Option<PathBuf>,
     expanded: HashSet<PathBuf>,
@@ -300,16 +354,20 @@ struct TreeszApp {
     /// Folder navigation history for the back/forward buttons.
     nav_history: Vec<PathBuf>,
     nav_index: usize,
-    filter: String,
     sort: SortKey,
     sort_desc: bool,
     scanning: bool,
     scan_handle: Option<ScanHandle>,
+    allocated: bool,
+    duplicates: u64,
     scan_started: Option<Instant>,
     scan_elapsed: Duration,
     progress: u64,
     progress_bytes: u64,
     errors: u64,
+    issues: Vec<String>,
+    list_scroll: UniformListScrollHandle,
+    table_scroll: ScrollHandle,
     revision: u64,
     /// Bumped whenever the root tree is replaced by a finished scan.
     root_generation: u64,
@@ -317,14 +375,21 @@ struct TreeszApp {
     view_epoch: u64,
     /// atime availability, computed once per scan instead of on every render.
     atime_coverage: (u64, u64),
-    analysis_cache: Option<(AnalysisKey, AnalysisData)>,
+    analysis_cache: Option<(AnalysisKey, Arc<AnalysisData>)>,
+    pending: Option<table_job::Pending>,
     tiles_cache: Option<(TilesKey, Vec<(TreemapNodeInfo, Tile)>)>,
     /// Splitter state shared with gpui's ResizablePanelGroup.
     resize_state: Entity<gpui_kit::component::ResizableState>,
     show_list: bool,
     show_chart: bool,
     /// Path shown by the lightweight "properties" popup, if any.
+    removal: Option<file_actions::Removal>,
     properties_path: Option<PathBuf>,
+    details: Option<properties::Details>,
+    details_task: Option<Task<()>>,
+    home: bool,
+    disks: Result<Vec<volumes::Volume>, String>,
+    disk_task: Option<Task<()>>,
     /// Validation error shown as a modal card when a scan cannot start.
     scan_error: Option<String>,
     /// Result of the latest GitHub Releases check. Auto checks only show a badge.
@@ -343,6 +408,7 @@ struct TreeszApp {
     /// Tile currently under the cursor, when its label does not fit.
     hover_tile: Option<TileHint>,
     toast: Option<String>,
+    validation: Option<Task<()>>,
     scan_task: Option<Task<()>>,
     progress_task: Option<Task<()>>,
     _dialog_task: Option<Task<()>>,
@@ -359,7 +425,9 @@ struct TreeszApp {
     _appearance_subscription: Subscription,
     _bounds_subscription: Subscription,
     _path_subscription: Subscription,
+    _network_subscription:Subscription,
     _filter_subscription: Subscription,
+    _refresh_subscription: Subscription,
 }
 
 impl TreeszApp {
@@ -368,7 +436,6 @@ impl TreeszApp {
         let default_path = config
             .last_path
             .as_ref()
-            .filter(|path| path.is_dir())
             .map(|path| path.to_string_lossy().into_owned())
             .or_else(|| {
                 std::env::var("USERPROFILE")
@@ -383,8 +450,11 @@ impl TreeszApp {
             });
 
         let path_input = cx.new(|cx| InputState::new(window, cx).default_value(default_path));
+        let exclusions_input = cx.new(|cx| InputState::new(window, cx)
+            .default_value(config.exclusions.clone())
+            .placeholder("例如 .git/;node_modules/;*.log;Thumbs.db"));
         let filter_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("按名称过滤…")
+            InputState::new(window, cx).placeholder("搜索名称或组合筛选，如 ext:zip min:10")
         });
 
         let path_subscription = cx.subscribe_in(&path_input, window, |this, input, event, window, cx| {
@@ -393,14 +463,45 @@ impl TreeszApp {
                 this.scan(text, window, cx);
             }
         });
-        let filter_subscription = cx.subscribe_in(&filter_input, window, |this, input, event, _, cx| {
+        let filter_subscription = cx.subscribe_in(&filter_input, window, |this, _, event, _, cx| {
             if matches!(event, InputEvent::Change) {
-                this.filter = input.read(cx).value().to_string();
-                cx.notify();
+                this.filter_changed(cx);
             }
         });
 
         let weak = cx.weak_entity();
+        // A focused input can disappear when the exclusions strip closes.
+        // Intercept at window level so refresh still works with no focused child.
+        let refresh_view = cx.weak_entity();
+        let window_id = Window::window_handle(window).window_id();
+        let refresh_subscription = cx.intercept_keystrokes(move |event, win, cx| {
+            let key = &event.keystroke;
+            if key.modifiers.alt || key.modifiers.shift || Window::window_handle(win).window_id()!=window_id{return}
+            let nav=key.modifiers.control || key.modifiers.platform;
+            if !matches!(key.key.as_str(),"f5"|"escape") && !(nav && matches!(key.key.as_str(),"1"|"2"|"f"|"l")){return}
+            let _=refresh_view.update(cx,|this,cx|{
+                if this.removal.is_some() {
+                    if key.key == "escape" { this.dismiss_removal(cx); }
+                    cx.stop_propagation();
+                    return;
+                }
+                if this.update_modal || this.scan_error.is_some() || this.properties_path.is_some(){return}
+                match key.key.as_str(){
+                    "1" if nav=>this.switch_page(Page::Home,cx),
+                    "2" if nav=>this.switch_page(Page::Results,cx),
+                    "l" if nav => this.path_input.focus_handle(cx).focus(win, cx),
+                    "f" if nav && this.page() == Page::Results && this.show_list
+                        && this.panel_tab == PanelTab::Tree && this.tools.results.is_none() => {
+                        this.filter_input.focus_handle(cx).focus(win, cx);
+                    }
+                    "escape" if this.editor_visible()=>{this.close_editors();cx.notify()},
+                    "f5" if this.page()==Page::Home=>{this.load_disks(cx);cx.notify()},
+                    "f5" if this.tools.results.is_none()=>this.refresh_snapshot(nav,None,cx),
+                    _=>return,
+                }
+                cx.stop_propagation();
+            });
+        });
         let appearance_subscription = window.observe_window_appearance(move |window, cx| {
             let mode = ThemeMode::from(window.appearance());
             let _ = weak.update(cx, move |this, cx| this.on_system_appearance_changed(mode, cx));
@@ -423,9 +524,17 @@ impl TreeszApp {
         let palette = config.palette;
         let col_visible = config.col_visible;
         let system_mode = ThemeMode::from(window.appearance());
+        let tools=tools_ui::Tools::new(window,cx);
+        let network_subscription=cx.subscribe_in(&tools.network,window,|this,_,event,win,cx|{
+            if matches!(event,InputEvent::PressEnter{..}) && this.editor_visible(){this.scan_network(win,cx)}
+        });
         let mut this = Self {
+            tools,
+            _network_subscription:network_subscription,
             path_input,
             filter_input,
+            exclusions_input,
+            edit_exclusions: false,
             root: None,
             root_path: None,
             expanded: HashSet::new(),
@@ -433,26 +542,37 @@ impl TreeszApp {
             treemap_parent: None,
             nav_history: Vec::new(),
             nav_index: 0,
-            filter: String::new(),
             sort: SortKey::Size,
             sort_desc: true,
             scanning: false,
             scan_handle: None,
+            allocated: false,
+            duplicates: 0,
             scan_started: None,
             scan_elapsed: Duration::ZERO,
             progress: 0,
             progress_bytes: 0,
             errors: 0,
+            issues: Vec::new(),
+            list_scroll: UniformListScrollHandle::new(),
+            table_scroll: ScrollHandle::new(),
             revision: 0,
             root_generation: 0,
             view_epoch: 0,
             atime_coverage: (0, 0),
             analysis_cache: None,
+            pending: None,
             tiles_cache: None,
             resize_state,
             show_list: config.show_list,
             show_chart: config.show_chart,
+            removal: None,
             properties_path: None,
+            details: None,
+            details_task: None,
+            home: true,
+            disks: Ok(Vec::new()),
+            disk_task: None,
             scan_error: None,
             update_check: None,
             update_modal: false,
@@ -465,6 +585,7 @@ impl TreeszApp {
             install_task: None,
             hover_tile: None,
             toast: None,
+            validation: None,
             scan_task: None,
             progress_task: None,
             _dialog_task: None,
@@ -482,8 +603,10 @@ impl TreeszApp {
             _bounds_subscription: bounds_subscription,
             _path_subscription: path_subscription,
             _filter_subscription: filter_subscription,
+            _refresh_subscription: refresh_subscription,
         };
         this.apply_theme(cx);
+        this.load_disks(cx);
         // 启动时静默检查一次：只更新标题栏角标，不弹窗打扰用户。
         this.check_update(false, cx);
         PALETTE.store(palette.to_code(), Ordering::Relaxed);
@@ -561,7 +684,7 @@ impl TreeszApp {
     }
 
     fn toggle_column(&mut self, bit: u32, cx: &mut Context<Self>) {
-        if bit == 0 || bit > (1 << ColumnId::all().len()) {
+        if !bit.is_power_of_two() || bit >= (1 << PanelTab::Tree.columns().len()) {
             return;
         }
         self.config.col_visible ^= bit;
@@ -606,6 +729,11 @@ impl TreeszApp {
         out
     }
 
+    fn data_column(&self, column: ColumnId) -> Div {
+        let width = self.col_width(column);
+        div().w(px(width)).min_w(px(column.compact(self.panel_tab, width))).overflow_hidden()
+    }
+
     fn header_cell(
         &self,
         column: ColumnId,
@@ -613,6 +741,12 @@ impl TreeszApp {
         right: bool,
         cx: &mut Context<Self>,
     ) -> (ColumnId, AnyElement) {
+        let label=match column{
+            ColumnId::Size=>self.tr(label,"Size","크기"),ColumnId::Ratio=>self.tr(label,"Share","비율"),
+            ColumnId::Count=>self.tr(label,"Files","파일 수"),ColumnId::Date=>self.tr(label,"Modified","수정일"),
+            ColumnId::Type=>self.tr(label,"Type","유형"),ColumnId::Created=>self.tr(label,"Created","생성일"),
+            ColumnId::Accessed=>self.tr(label,"Accessed","접근일"),
+        };
         let key = column.sort_key();
         let active = self.sort == key;
         let arrow = if active {
@@ -620,11 +754,10 @@ impl TreeszApp {
         } else {
             ""
         };
-        let cell = div()
+        let cell = self.data_column(column)
             .id(("sort-header", column as usize))
-            .w(px(self.col_width(column)))
             .h(px(24.))
-            .flex_shrink_0()
+            .whitespace_nowrap()
             .flex()
             .items_center()
             .when(right, |this| this.justify_end().pr_3())
@@ -648,9 +781,7 @@ impl TreeszApp {
         medium: bool,
         color: Hsla,
     ) -> (ColumnId, AnyElement) {
-        let cell = div()
-            .w(px(self.col_width(column)))
-            .flex_shrink_0()
+        let cell = self.data_column(column)
             .truncate()
             .when(right, |this| this.text_right().pr_3())
             .when(!right, |this| this.px_3())
@@ -662,9 +793,7 @@ impl TreeszApp {
     }
 
     fn ratio_cell(&self, column: ColumnId, ratio: f64, tint: Hsla) -> (ColumnId, AnyElement) {
-        let cell = div()
-            .w(px(self.col_width(column)))
-            .flex_shrink_0()
+        let cell = self.data_column(column)
             .px_3()
             .flex()
             .items_center()
@@ -696,6 +825,19 @@ impl TreeszApp {
         (column, cell)
     }
 
+    fn filter_changed(&mut self, cx: &mut Context<Self>) {
+        self.list_scroll = UniformListScrollHandle::new();
+        self.table_scroll = ScrollHandle::new();
+        cx.notify();
+    }
+
+    // Programmatic edits do not emit InputEvent::Change. Always read the query
+    // from the input, including when validating a completed background search.
+    fn set_filter(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter_input.update(cx, |input, cx| input.set_value(text.to_owned(), window, cx));
+        self.filter_changed(cx);
+    }
+
     fn save_settings(&mut self) {
         self.config.show_list = self.show_list;
         self.config.show_chart = self.show_chart;
@@ -704,72 +846,91 @@ impl TreeszApp {
 
     /// Start a fresh scan of `text`.
     fn scan(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        let raw = text.trim();
-        let path = PathBuf::from(raw);
+        self.scan_mode(text, self.allocated, window, cx);
+    }
 
-        // Validate before touching the current view so a typo in the path box
-        // never wipes a scan the user already has on screen.
-        let invalid = if raw.is_empty() {
-            Some("请输入要扫描的目录路径。".to_string())
-        } else if !path.exists() {
-            Some(format!("目录不存在：{}", path.display()))
-        } else if !path.is_dir() {
-            Some(format!("这不是文件夹，而是一个文件：{}", path.display()))
-        } else if let Err(err) = std::fs::read_dir(&path) {
-            // `exists()` can still succeed on a directory we cannot enumerate
-            // (e.g. protected system folders), so probe readability here.
-            Some(format!("无法读取该目录（{}）：{}", err, path.display()))
-        } else {
-            None
-        };
-        if let Some(message) = invalid {
-            logging::warn(format!("扫描路径无效：{} — {}", path.display(), message));
-            self.scan_error = Some(message);
-            cx.notify();
-            return;
-        }
+    fn scan_mode(&mut self, text: String, allocated: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.removal.is_some() {return;}
+        let path = PathBuf::from(text.trim());
+        self.scan_error = None;
+        self.validation = Some(cx.spawn_in(window, async move |this, cx| {
+            let (path, result) = cx.background_spawn(async move {
+                let result = scanner::validate_root(&path);
+                (path, result)
+            }).await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.validation = None;
+                match result {
+                    Ok(()) => {
+                        view.allocated = allocated;
+                        view.start_scan(Source::Local(path), window, cx);
+                    }
+                    Err(message) => {
+                        logging::warn(format!("扫描路径无效：{message}"));
+                        view.scan_error = Some(message);
+                        cx.notify();
+                    }
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    fn start_scan(&mut self, source: Source, window: &mut Window, cx: &mut Context<Self>) {
+        if self.removal.is_some() { return; }
+        let path = source.path();
+        self.tools.reset();
+        self.close_editors();
+        self.tools.external = !matches!(source,Source::Local(_));
+        if self.tools.external { self.allocated=false; self.edit_exclusions=false; }
         self.scan_error = None;
         logging::info(format!("开始扫描：{}", path.display()));
 
-        self.config.last_path = Some(path.clone());
-        self.config.save();
+        self.home = false;
+        self.properties_path = None;
+        self.details_task = None;
 
         self.cancel_scan(cx);
         self.revision = self.revision.wrapping_add(1);
         let revision = self.revision;
         self.analysis_cache = None;
+        self.pending = None;
         self.tiles_cache = None;
         self.atime_coverage = (0, 0);
         self.root = None;
+        self.root_path = None;
         self.expanded.clear();
         self.selected = None;
         self.treemap_parent = None;
         self.hover_tile = None;
-        self.filter.clear();
-        self.filter_input
-            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.set_filter("", window, cx);
         self.scanning = true;
         self.progress = 0;
         self.progress_bytes = 0;
         self.errors = 0;
+        self.issues.clear();
         self.scan_started = Some(Instant::now());
         self.scan_elapsed = Duration::ZERO;
         self.toast = None;
 
-        let handle = ScanHandle::new();
+        self.duplicates = 0;
+        let mut handle = ScanHandle::new();
+        handle.rules = Arc::new(exclusions::Rules::parse(&self.config.exclusions).unwrap_or_default());
+        if self.allocated {
+            handle.allocation = Some(Arc::default());
+        }
         self.scan_handle = Some(handle.clone());
 
-        let scan_path = path.clone();
         let task_handle = handle.clone();
         self.scan_task = Some(cx.spawn(async move |this, cx| {
             // Both the tree walk and the atime coverage scan are done off the
             // UI thread. Doing coverage in the completion callback used to
             // freeze the window for hundreds of milliseconds on big trees.
-            let (result, coverage) = cx
+            let result = cx
                 .background_spawn(async move {
-                    let tree = scanner::scan(&scan_path, &task_handle);
-                    let coverage = access_time_coverage(&tree);
-                    (tree, coverage)
+                    let tree = source.scan(&task_handle)?;
+                    let coverage = if task_handle.is_cancelled() { (0, 0) } else { access_time_coverage(&tree) };
+                    Ok::<_,String>((tree, coverage))
                 })
                 .await;
 
@@ -777,11 +938,26 @@ impl TreeszApp {
                 if view.revision != revision {
                     return;
                 }
+                let (result,coverage)=match result{
+                    Ok(tree)=>tree,
+                    Err(message)=>{view.scanning=false;view.scan_handle=None;view.progress_task=None;view.scan_error=Some(message);view.tools.external=false;cx.notify();return}
+                };
+                view.progress = handle.scanned();
+                view.progress_bytes = handle.bytes();
+                view.errors = handle.errors();
+                view.issues = handle.take_issues();
+                view.duplicates = handle.duplicates.load(Ordering::Relaxed);
                 view.root_generation = view.root_generation.wrapping_add(1);
                 view.atime_coverage = coverage;
                 view.analysis_cache = None;
                 view.tiles_cache = None;
+                if !view.tools.external && result.is_dir && !result.failed {
+                    view.config.remember(&path);
+                    view.config.save();
+                }
+                view.tools.rules=view.config.exclusions.clone();
                 view.root = Some(Arc::new(result));
+                view.record_history();
                 view.root_path = Some(path.clone());
                 view.nav_history = vec![path];
                 view.nav_index = 0;
@@ -807,6 +983,10 @@ impl TreeszApp {
             });
         }));
 
+        self.watch_scan(cx);
+    }
+
+    fn watch_scan(&mut self, cx: &mut Context<Self>) {
         self.progress_task = Some(cx.spawn(async move |this, cx| {
             loop {
                 let active = this
@@ -817,7 +997,9 @@ impl TreeszApp {
                         if let Some(handle) = &view.scan_handle {
                             view.progress = handle.scanned();
                             view.progress_bytes = handle.bytes();
-                            view.errors = handle.errors();
+                            if view.root.is_none() {
+                                view.errors = handle.errors();
+                            }
                         }
                         view.scan_elapsed = view
                             .scan_started
@@ -847,7 +1029,14 @@ impl TreeszApp {
     fn cancel_scan(&mut self, cx: &mut Context<Self>) {
         if let Some(handle) = &self.scan_handle {
             handle.cancel();
+            if self.root.is_none(){self.tools.external=false;}
+            self.stop_monitor();
+            self.cancel_schedule();
+            logging::info("用户取消扫描");
+            self.revision = self.revision.wrapping_add(1);
+            self.toast = Some("已取消扫描".to_string());
         }
+        self.validation = None;
         self.scan_task = None;
         self.progress_task = None;
         self.scan_handle = None;
@@ -913,13 +1102,13 @@ impl TreeszApp {
     /// running app via a detached script, and quit so the script can restart
     /// the new version. The HTTP / unpack work runs off the UI thread.
     fn download_update(&mut self, cx: &mut Context<Self>) {
-        let (version, download_url, asset_name) = match self.update_check.as_ref() {
-            Some(UpdateCheck::Available { version, download_url, asset_name, .. }) => {
-                (version.clone(), download_url.clone(), asset_name.clone())
+        let (version, download_url, asset_name,digest) = match self.update_check.as_ref() {
+            Some(UpdateCheck::Available { version, download_url, asset_name,digest }) => {
+                (version.clone(), download_url.clone(), asset_name.clone(),digest.clone())
             }
             _ => return,
         };
-        if download_url.is_empty() {
+        if download_url.is_empty() || digest.is_empty() {
             cx.open_url("https://github.com/qalong/treesz/releases/latest");
             return;
         }
@@ -940,7 +1129,14 @@ impl TreeszApp {
             let counters = progress.clone();
             let result = cx
                 .background_spawn(async move {
-                    download_release_to_disk(&version, &file_name, &url, &counters)
+                    let mut result=Err(String::new());
+                    for attempt in 0..3 {
+                        counters.done.store(0,Ordering::Relaxed);
+                        result=download_release_to_disk(&version,&file_name,&url,&digest,&counters);
+                        if !matches!(&result,Err(e) if e.starts_with("下载失败") || e.starts_with("下载中断")) || attempt==2 {break}
+                        std::thread::sleep(Duration::from_millis(450<<attempt));
+                    }
+                    result
                 })
                 .await;
 
@@ -1040,6 +1236,28 @@ impl TreeszApp {
         }));
     }
 
+    fn export_issues(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let report = format!("TreeSZ · {} 项无法读取，记录前 {} 项\n{}\n",
+            self.errors, self.issues.len(), self.issues.join("\n"));
+        self._dialog_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let Some(file) = rfd::AsyncFileDialog::new()
+                .set_file_name("treesz-issues.txt")
+                .add_filter("TXT", &["txt"])
+                .save_file().await else { return };
+            let path = file.path().to_path_buf();
+            let result = cx.background_spawn(async move {
+                std::fs::write(path, report)
+            }).await;
+            let _ = this.update_in(cx, |view, _, cx| {
+                view.toast = Some(match result {
+                    Ok(()) => "已导出异常明细".to_string(),
+                    Err(err) => format!("导出失败：{err}"),
+                });
+                cx.notify();
+            });
+        }));
+    }
+
     /// Export the currently visible analysis table to CSV.
     fn export_csv(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.root.is_none() {
@@ -1050,6 +1268,7 @@ impl TreeszApp {
         // Clone only the Arc: CSV generation (which may walk millions of
         // nodes) runs on a background executor, never on the UI thread.
         let root = self.root.clone();
+        let allocated = self.allocated;
         let panel_tab = self.panel_tab;
         let top_n = self.top_n;
         let old_filter = OldFilter {
@@ -1060,7 +1279,7 @@ impl TreeszApp {
         let dist_mode = self.dist_mode;
         self._dialog_task = Some(cx.spawn_in(window, async move |this, cx| {
             let picked = rfd::AsyncFileDialog::new()
-                .set_file_name("treesz-report.csv")
+                .set_file_name(if allocated { "treesz-allocated.csv" } else { "treesz-report.csv" })
                 .add_filter("CSV", &["csv"])
                 .save_file()
                 .await;
@@ -1076,6 +1295,11 @@ impl TreeszApp {
                             &old_filter,
                             dist_mode,
                         );
+                        let mut content = content;
+                        if allocated && let Some(end) = content.find('\n') {
+                            let header = content[..end].replace("大小", "磁盘占用").replace("占用(字节),占用,", "占用(字节),磁盘占用,");
+                            content.replace_range(..end, &header);
+                        }
                         std::fs::write(&write_target, content.as_bytes())
                     })
                     .await;
@@ -1095,6 +1319,11 @@ impl TreeszApp {
     fn select(&mut self, path: PathBuf, is_dir: bool, cx: &mut Context<Self>) {
         self.selected = Some(path.clone());
         self.hover_tile = None;
+        if !is_dir && let Some(parent)=path.parent(){
+            self.treemap_parent=Some(parent.to_owned());
+            self.tools.page=0;
+            self.tiles_cache=None;
+        }
         if is_dir {
             // Only expansion changes the table contents. Selecting a file just
             // repaints a row and must not rebuild a million-node analysis.
@@ -1104,6 +1333,8 @@ impl TreeszApp {
             } else {
                 self.expanded.insert(path.clone());
             }
+            self.tools.page=0;
+            self.tiles_cache=None;
             self.treemap_parent = Some(path.clone());
             self.push_nav(path);
         }
@@ -1146,6 +1377,7 @@ impl TreeszApp {
 
     /// Restore the visible state from the current history entry.
     fn apply_nav(&mut self, cx: &mut Context<Self>) {
+        self.tools.page=0;self.tiles_cache=None;
         let Some(path) = self.nav_history.get(self.nav_index).cloned() else {
             return;
         };
@@ -1161,6 +1393,7 @@ impl TreeszApp {
     }
 
     fn treemap_up(&mut self, cx: &mut Context<Self>) {
+        self.tools.page=0;self.tiles_cache=None;
         self.hover_tile = None;
         let current = self.treemap_parent.clone().or_else(|| self.root_path.clone());
         if let Some(root) = &self.root
@@ -1190,28 +1423,14 @@ impl TreeszApp {
 
     /// Return the current view, rebuilding each half only when its own input
     /// changed. Clicking a file, for example, rebuilds nothing at all.
-    fn build_view_data(&mut self) -> ViewData {
-        let analysis_key = AnalysisKey {
-            root_generation: self.root_generation,
-            panel_tab: self.panel_tab,
-            filter: self.filter.clone(),
-            sort: self.sort,
-            sort_desc: self.sort_desc,
-            top_n: self.top_n,
-            min_size_step: self.min_size_step,
-            idle_day_step: self.idle_day_step,
-            use_accessed: self.use_accessed,
-            dist_mode: self.dist_mode,
-            expansion: self.view_epoch,
-        };
-        let analysis = match &self.analysis_cache {
-            Some((key, cached)) if *key == analysis_key => cached.clone(),
-            _ => {
-                let computed = self.compute_analysis();
-                self.analysis_cache = Some((analysis_key, computed.clone()));
-                computed
+    fn build_view_data(&mut self, cx: &mut Context<Self>) -> ViewData {
+        let analysis = self.table_data(cx);
+        if self.tools.scroll_selection && self.pending.is_none() && let AnalysisData::Tree(rows)=analysis.as_ref() {
+            self.tools.scroll_selection=false;
+            if let Some(index)=rows.iter().position(|r|Some(&r.path)==self.selected.as_ref()){
+                self.list_scroll.scroll_to_item(index,ScrollStrategy::Center);
             }
-        };
+        }
 
         let tiles_key = TilesKey {
             root_generation: self.root_generation,
@@ -1229,56 +1448,7 @@ impl TreeszApp {
         ViewData { analysis, tiles }
     }
 
-    fn compute_analysis(&self) -> AnalysisData {
-        let Some(root) = &self.root else {
-            return AnalysisData::Tree(Vec::new());
-        };
-        let total = root.size;
-
-        match self.panel_tab {
-            PanelTab::Tree => {
-                let mut rows = Vec::new();
-                if self.filter.trim().is_empty() {
-                    self.append_rows(root, 0, total, &mut rows);
-                    if rows.len() >= MAX_TREE_ROWS {
-                        rows.push(Self::note_row(MAX_TREE_ROWS));
-                    }
-                } else {
-                    let needle = self.filter.trim().to_lowercase();
-                    let mut matches: Vec<&FsNode> = Vec::new();
-                    collect_matches(root, &needle, &mut matches);
-                    sort_nodes(&mut matches, self.sort, self.sort_desc);
-                    let truncated = matches.len() > MAX_TREE_ROWS;
-                    for node in matches.into_iter().take(MAX_TREE_ROWS) {
-                        rows.push(Self::make_row(node, 0, total));
-                    }
-                    if truncated {
-                        rows.push(Self::note_row(MAX_TREE_ROWS));
-                    }
-                }
-                AnalysisData::Tree(rows)
-            }
-            PanelTab::TopFiles => AnalysisData::Files(top_files(root, self.top_n, total)),
-            PanelTab::OldFiles => {
-                let filter = OldFilter {
-                    min_size: MIN_SIZE_STEPS_MB[self.min_size_step] * 1024 * 1024,
-                    idle_days: IDLE_DAY_STEPS[self.idle_day_step],
-                    use_accessed: self.use_accessed,
-                };
-                AnalysisData::Files(old_files(root, &filter, total, std::time::SystemTime::now()))
-            }
-            PanelTab::Distribution => match self.dist_mode {
-                DistMode::Extension => AnalysisData::Extensions(by_extension(root, total)),
-                DistMode::Age => AnalysisData::Ages(by_age(
-                    root,
-                    total,
-                    std::time::SystemTime::now(),
-                )),
-            },
-        }
-    }
-
-    fn compute_tiles(&self) -> Vec<(TreemapNodeInfo, Tile)> {
+    fn compute_tiles(&mut self) -> Vec<(TreemapNodeInfo, Tile)> {
         let Some(root) = &self.root else {
             return Vec::new();
         };
@@ -1295,7 +1465,10 @@ impl TreeszApp {
             .filter(|node| node.size > 0)
             .collect();
         children.sort_by_key(|node| std::cmp::Reverse(node.size));
-        children.truncate(48);
+        self.tools.pages=children.len().div_ceil(48).max(1);
+        let page = self.tools.page.min(self.tools.pages-1);
+        self.tools.page=page;
+        let children=&children[page*48..children.len().min((page+1)*48)];
 
         let items: Vec<TreemapItem> = children
             .iter()
@@ -1314,7 +1487,7 @@ impl TreeszApp {
                 size: node.size,
                 share: percent(node.size, parent.size.max(1)),
                 is_dir: node.is_dir,
-                tone: size_tone(node.size, parent.size.max(1)),
+                tone: insights::tone(node,self.tools.color,parent.size),
             })
             .collect();
 
@@ -1322,21 +1495,6 @@ impl TreeszApp {
             .into_iter()
             .filter_map(|tile| map.get(tile.key).cloned().map(|info| (info, tile)))
             .collect()
-    }
-
-    fn append_rows(&self, node: &FsNode, depth: usize, total: u64, out: &mut Vec<Row>) {
-        if out.len() >= MAX_TREE_ROWS {
-            return;
-        }
-        out.push(Self::make_row(node, depth, total));
-        if !node.is_dir || !self.expanded.contains(&node.path) {
-            return;
-        }
-        let mut children: Vec<&FsNode> = node.children.iter().collect();
-        sort_nodes(&mut children, self.sort, self.sort_desc);
-        for child in children {
-            self.append_rows(child, depth + 1, total, out);
-        }
     }
 
     fn make_row(node: &FsNode, depth: usize, total: u64) -> Row {
@@ -1354,28 +1512,9 @@ impl TreeszApp {
             ratio: percent(node.size, total),
             tone: size_tone(node.size, total.max(1)),
             failed: node.failed,
-            note: false,
         }
     }
 
-    fn note_row(shown: usize) -> Row {
-        Row {
-            path: PathBuf::new(),
-            name: format!("… 仅显示前 {} 项，使用过滤或收起目录缩小范围", shown),
-            size: 0,
-            files: 0,
-            modified: None,
-            accessed: None,
-            created: None,
-            is_dir: false,
-            depth: 0,
-            expandable: false,
-            ratio: 0.0,
-            tone: 0.0,
-            failed: false,
-            note: true,
-        }
-    }
 }
 
 /// Compact value for the "文件类型" column. Directories get their own label;
@@ -1441,18 +1580,9 @@ fn sort_nodes(nodes: &mut Vec<&FsNode>, key: SortKey, desc: bool) {
     });
 }
 
-fn collect_matches<'a>(node: &'a FsNode, needle: &str, out: &mut Vec<&'a FsNode>) {
-    if contains_name(&node.name, needle) {
-        out.push(node);
-    }
-    for child in &node.children {
-        collect_matches(child, needle, out);
-    }
-}
-
 fn collect_all<'a>(node: &'a FsNode, out: &mut Vec<&'a FsNode>) {
     out.push(node);
-    for child in &node.children {
+    for child in node.children.iter() {
         collect_all(child, out);
     }
 }
@@ -1573,48 +1703,6 @@ fn build_csv(
     out
 }
 
-/// Build the shared right-click menu for a file or directory.
-fn build_file_context_menu(
-    menu: PopupMenu,
-    weak: WeakEntity<TreeszApp>,
-    path: PathBuf,
-    is_dir: bool,
-) -> PopupMenu {
-    let open_path = path.clone();
-    let locate_path = path.clone();
-    let copy_path = path.to_string_lossy().into_owned();
-    let props_path = path.clone();
-    let props_weak = weak.clone();
-    menu.item(
-        PopupMenuItem::new(if is_dir { "打开文件夹" } else { "打开文件" })
-            .icon(IconName::FolderOpen)
-            .on_click(move |_, _, cx| cx.open_with_system(&open_path)),
-    )
-    .item(
-        PopupMenuItem::new("打开文件位置")
-            .icon(IconName::Folder)
-            .on_click(move |_, _, cx| cx.reveal_path(&locate_path)),
-    )
-    .separator()
-    .item(
-        PopupMenuItem::new("复制路径")
-            .icon(IconName::Copy)
-            .on_click(move |_, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(copy_path.clone()));
-            }),
-    )
-    .item(
-        PopupMenuItem::new("属性")
-            .icon(IconName::Info)
-            .on_click(move |_, _, cx| {
-                let _ = props_weak.update(cx, |this, cx| {
-                    this.properties_path = Some(props_path.clone());
-                    cx.notify();
-                });
-            }),
-    )
-}
-
 /// Right-click menu on a table header: toggle individual data columns.
 fn build_column_menu(
     menu: PopupMenu,
@@ -1667,14 +1755,18 @@ fn find_parent(node: &FsNode, target: &Path) -> Option<PathBuf> {
 
 impl Render for TreeszApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let view = self.build_view_data();
+        let view = self.build_view_data(cx);
         let analysis = view.analysis;
         let tiles = view.tiles;
-        let is_empty = self.root.is_none() && !self.scanning;
+        let show_home = self.page()==Page::Home;
 
         // A hidden side must not leave a fixed-width empty slot, and hiding
         // both panels must still offer an obvious way back.
-        let workspace_body = if self.show_list && self.show_chart {
+        let workspace_body = if self.tools.results.is_some() && !self.home {
+            self.result_panel(cx)
+        } else if show_home {
+            self.render_home(cx).into_any_element()
+        } else if self.show_list && self.show_chart {
             h_resizable("workspace")
                 .with_state(&self.resize_state)
                 .child(
@@ -1774,8 +1866,9 @@ impl Render for TreeszApp {
             )
             // ---------- custom title bar (Zed style) ----------
             .child(self.render_title_bar(cx))
-            // ---------- compact info bar ----------
-            .child(self.render_infobar())
+            .child(self.navigation(cx))
+            .when(self.editor_visible(),|el|el.child(self.editor(cx)))
+            .when(!show_home && self.tools.results.is_none() && self.root.is_some(),|el|el.child(self.render_infobar(cx)))
             // ---------- workspace (resizable splitter between list and chart) ----------
             .child(workspace)
             // ---------- status bar ----------
@@ -1803,7 +1896,28 @@ impl Render for TreeszApp {
                             }),
                     )
                     .child(self.status_text())
-                    .child(div().flex_1())
+                    .when(!show_home && !self.issues.is_empty(), |bar| {
+                        bar.child(div().id("scan-issues").cursor_pointer().text_color(accent())
+                            .child("查看异常")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let preview = this.issues.iter().take(5)
+                                    .map(|s| s.chars().take(150).collect::<String>())
+                                    .collect::<Vec<_>>();
+                                let report = format!("共 {} 项无法读取，预览 {} 项。可导出 {} 条明细。\n\n{}",
+                                    this.errors, preview.len(), this.issues.len(), preview.join("\n"));
+                                cx.background_spawn(async move {
+                                    rfd::MessageDialog::new().set_title("TreeSZ · 扫描异常")
+                                        .set_description(report).show();
+                                }).detach();
+                            })))
+                            .child(div().id("export-issues").cursor_pointer().text_color(accent())
+                                .child("导出异常")
+                                .on_click(cx.listener(|this, _, window, cx| this.export_issues(window, cx))))
+                    })
+                    .child(div().flex_1().min_w_0().truncate().text_color(ink_soft())
+                        .when_some(self.scan_handle.as_ref().and_then(ScanHandle::recent_dir), |el, path| {
+                            el.child(path.to_string_lossy().into_owned())
+                        }))
                     .child(match &self.toast {
                         Some(text) => div().text_color(accent()).child(text.clone()),
                         None => div().child(""),
@@ -1817,25 +1931,8 @@ impl Render for TreeszApp {
                             .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
                     ),
             )
-            .when(is_empty, |this| {
-                this.child(
-                    div()
-                        .absolute()
-                        .left(relative(0.20))
-                        .top(relative(0.40))
-                        .w(relative(0.50))
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap_2()
-                        .child(Icon::new(IconName::HardDrive).text_color(ink_faint()))
-                        .child(div().child("开始分析磁盘空间"))
-                        .child(
-                            div()
-                                .text_color(ink_soft())
-                                .child("输入路径，或选择目录后扫描。"),
-                        ),
-                )
+            .when_some(self.removal.as_ref(), |this, state| {
+                this.child(self.removal_dialog(state, cx))
             })
             .when_some(self.properties_path.clone(), |this, path| {
                 this.child(self.render_properties(&path, cx))
@@ -1864,47 +1961,7 @@ impl TreeszApp {
             .size_full()
             .when(show_border, |this| this.border_l_1().border_color(line()))
             .bg(panel_bg())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .h(px(28.))
-                    .px_3()
-                    .flex_shrink_0()
-                    .border_b_1()
-                    .border_color(line())
-                    .child(Icon::new(IconName::ChartPie).xsmall().text_color(accent()))
-                    .child("空间分布")
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(ink_faint())
-                            .child(if self.palette == TreemapPalette::Deep {
-                                "越深占用越大"
-                            } else {
-                                "越亮占用越大"
-                            }),
-                    )
-                    .child(
-                        // Compact icon button: the hover background stays inside
-                        // the 28px header instead of overlapping its bottom rule.
-                        div()
-                            .id("treemap-up")
-                            .w(px(20.))
-                            .h(px(20.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .text_color(ink_soft())
-                            .hover(|style| style.bg(panel_alt()).text_color(accent()))
-                            .child(Icon::new(IconName::ArrowLeft).xsmall())
-                            .on_click(cx.listener(|this, _, _, cx| this.treemap_up(cx))),
-                    ),
-            )
+            .child(self.chart_header(cx))
             .child(
                 div()
                     .id("treemap-canvas")
@@ -1941,7 +1998,7 @@ impl TreeszApp {
         let name = node
             .map(|n| n.name.clone())
             .unwrap_or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
-        let kind = if node.map(|n| n.is_dir).unwrap_or_else(|| path.is_dir()) {
+        let kind = if node.is_some_and(|n| n.is_dir) {
             "文件夹"
         } else {
             "文件"
@@ -1949,9 +2006,9 @@ impl TreeszApp {
         let size = node.map(|n| n.size).unwrap_or(0);
         let files = node.map(|n| n.files).unwrap_or(0);
         let dirs = node.map(|n| n.dirs).unwrap_or(0);
-        let modified = node.and_then(|n| n.modified).or_else(|| std::fs::metadata(path).and_then(|m| m.modified()).ok());
-        let accessed = node.and_then(|n| n.accessed).or_else(|| std::fs::symlink_metadata(path).and_then(|m| m.accessed()).ok());
-        let created = node.and_then(|n| n.created).or_else(|| std::fs::metadata(path).and_then(|m| m.created()).ok());
+        let modified = node.and_then(|n| n.modified);
+        let accessed = node.and_then(|n| n.accessed);
+        let created = node.and_then(|n| n.created);
 
         let row = |label: &'static str, value: String| {
             div()
@@ -1959,7 +2016,7 @@ impl TreeszApp {
                 .gap_3()
                 .py_1()
                 .child(div().w(px(72.)).flex_shrink_0().text_color(ink_faint()).child(label))
-                .child(div().min_w_0().truncate().text_color(ink()).child(value))
+                .child(div().flex_1().min_w_0().whitespace_normal().text_color(ink()).child(value))
         };
 
         div()
@@ -1976,6 +2033,7 @@ impl TreeszApp {
             })
             .on_click(cx.listener(|this, _, _, cx| {
                 this.properties_path = None;
+                this.details_task = None;
                 cx.notify();
             }))
             .child(
@@ -1984,7 +2042,7 @@ impl TreeszApp {
                     .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                     .child(
                 div()
-                    .w(px(460.))
+                    .w(px(540.))
                     .max_h(px(520.))
                     .overflow_y_scrollbar()
                     .rounded_md()
@@ -2008,7 +2066,9 @@ impl TreeszApp {
                     )
                     .child(row("名称", name))
                     .child(row("类型", kind.to_string()))
-                    .child(row("大小", human_size(size)))
+                    .child(row(if self.allocated { "计入占用" } else { "扫描大小" }, human_size(size)))
+                    .when(self.details.is_none(), |el| el.child(row("当前状态", "读取中…".into())))
+                    .children(self.details.iter().flatten().map(|(key, value)| row(key, value.clone())))
                     .when(node.map(|n| n.is_dir).unwrap_or(false), |this| {
                         this.child(row("包含", format!("{} 个文件 · {} 个文件夹", human_count(files), human_count(dirs))))
                     })
@@ -2281,6 +2341,7 @@ impl TreeszApp {
             div()
                 .id(id)
                 .size(px(38.))
+                .flex_shrink_0()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -2298,7 +2359,7 @@ impl TreeszApp {
                     match action {
                         0 => window.minimize_window(),
                         1 => toggle_window_zoom(window),
-                        2 => window.remove_window(),
+                        2 => platform::close_main(window, cx),
                         _ => {}
                     }
                 })
@@ -2307,7 +2368,7 @@ impl TreeszApp {
 
         div()
             .w_full()
-            .h(px(38.))
+            .h(px(46.))
             .flex()
             .items_center()
             .gap_2()
@@ -2369,56 +2430,27 @@ impl TreeszApp {
                             .font_semibold()
                             .child("T"),
                     )
-                    .child(div().font_medium().text_color(ink()).child("treesz")),
+                    .child(div().font_semibold().text_sm().text_color(ink()).child("TreeSZ")),
             )
-            .child(
-                div().w(px(340.)).child(
-                    Input::new(&self.path_input)
-                        .prefix(Icon::new(IconName::Folder).xsmall()),
-                ),
-            )
-            .child(
-                Button::new("browse")
-                    .ghost()
-                    .icon(IconName::FolderOpen)
-                    .on_click(cx.listener(|this, _, window, cx| this.pick_folder(window, cx))),
-            )
-            .child(
-                Button::new("scan")
-                    .icon(IconName::Play)
-                    .when(self.scanning, |b| b.primary().loading(true))
-                    .when(!self.scanning, |b| b.ghost())
-                    .tooltip(if self.scanning { "正在扫描…" } else { "开始扫描" })
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        let text = this.path_input.read(cx).value().to_string();
-                        this.scan(text, window, cx);
-                    })),
-            )
-            .child(
-                Button::new("stop")
-                    .ghost()
-                    .icon(IconName::Square)
-                    .disabled(!self.scanning)
-                    .on_click(cx.listener(|this, _, _, cx| this.cancel_scan(cx))),
-            )
-            .child(
-                Button::new("refresh")
-                    .ghost()
-                    .icon(IconName::RefreshCw)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if let Some(path) = this.root_path.clone() {
-                            this.scan(path.to_string_lossy().to_string(), window, cx);
-                        }
-                    })),
-            )
-            .child(
-                Button::new("export-csv")
-                    .ghost()
-                    .icon(IconName::FileText)
-                    .on_click(cx.listener(|this, _, window, cx| this.export_csv(window, cx))),
-            )
+            .child(div().w(px(630.)).min_w_0().ml_2()
+                .child(Input::new(&self.path_input).prefix(Icon::new(IconName::Folder).xsmall())))
+            .child(Button::new("browse").ghost().small().icon(IconName::FolderOpen)
+                .tooltip("选择文件夹并扫描").disabled(self.scanning||self.validation.is_some())
+                .on_click(cx.listener(|app,_,w,cx|app.pick_folder(w,cx))))
+            .when(self.scanning||self.validation.is_some(),|bar|bar.child(
+                Button::new("stop").small().icon(IconName::Square).child(self.tr("停止","Stop","중지"))
+                    .on_click(cx.listener(|app,_,_,cx|app.cancel_scan(cx)))))
+            .when(!self.scanning&&self.validation.is_none(),|bar|bar.child(
+                Button::new("scan").small().primary().icon(IconName::Play)
+                    .child(self.tr("开始扫描","Scan","스캔")).tooltip("扫描上方路径 (Enter)")
+                    .on_click(cx.listener(|app,_,w,cx|{
+                        let text=app.path_input.read(cx).value().to_string();
+                        app.scan(text,w,cx)
+                    }))))
+            .child(div().flex_1().min_w(px(56.)).window_control_area(WindowControlArea::Drag))
             .child({
                 let weak = cx.weak_entity();
+                let language=self.config.language;
                 Button::new("theme")
                     .ghost()
                     .icon(match self.theme_choice {
@@ -2426,7 +2458,7 @@ impl TreeszApp {
                         ThemeChoice::Dark => IconName::Moon,
                         ThemeChoice::Light => IconName::Sun,
                     })
-                    .tooltip(format!("主题：{}", self.theme_choice.label()))
+                    .tooltip(format!("外观与语言 · {}", self.theme_choice.label()))
                     .dropdown_menu(move |menu, _, _| {
                         let current = ThemeChoice::from_code(THEME_CHOICE.load(Ordering::Relaxed));
                         let mut menu = menu;
@@ -2447,30 +2479,12 @@ impl TreeszApp {
                                     }),
                             );
                         }
-                        menu
-                    })
-            })
-            .child({
-                let weak = cx.weak_entity();
-                Button::new("palette")
-                    .ghost()
-                    .icon(IconName::ChartPie)
-                    .tooltip(format!("图形配色：{}", self.palette.label()))
-                    .dropdown_menu(move |menu, _, _| {
-                        let current = TreemapPalette::from_code(PALETTE.load(Ordering::Relaxed));
-                        let mut menu = menu;
-                        for choice in [TreemapPalette::Deep, TreemapPalette::Cool] {
-                            let weak = weak.clone();
-                            menu = menu.item(
-                                PopupMenuItem::new(choice.label())
-                                    .icon(IconName::ChartPie)
-                                    .checked(current == choice)
-                                    .on_click(move |_, _, cx| {
-                                        let _ = weak.update(cx, |this, cx| {
-                                            this.set_palette(choice, cx)
-                                        });
-                                    }),
-                            );
+                        menu=menu.separator().label("语言 · Language");
+                        for (i,label) in ["简体中文","English","한국어"].into_iter().enumerate(){
+                            let weak=weak.clone();
+                            menu=menu.item(PopupMenuItem::new(label).checked(language==i).on_click(move|_,_,cx|{
+                                let _=weak.update(cx,|app,cx|{app.config.language=i;app.config.save();cx.notify()});
+                            }))
                         }
                         menu
                     })
@@ -2508,44 +2522,10 @@ impl TreeszApp {
                         false,
                     ),
                 };
-                let mut button = Button::new("check-update").icon(icon).child(label).tooltip(tooltip);
-                button = if highlight { button.primary() } else { button.ghost() };
-                button.on_click(cx.listener(|this, _, _, cx| this.check_update(true, cx)))
+                let button=Button::new("check-update").small().icon(icon).tooltip(tooltip);
+                let button=if highlight{button.primary().child(label)}else{button.ghost()};
+                button.on_click(cx.listener(|app,_,_,cx|app.check_update(true,cx)))
             })
-            .child(div().flex_1().window_control_area(WindowControlArea::Drag))
-            .child(
-                div().w(px(160.)).child(
-                    Input::new(&self.filter_input)
-                        .prefix(Icon::new(IconName::Search).xsmall())
-                        .cleanable(true),
-                ),
-            )
-            .child(
-                Button::new("toggle-list")
-                    .ghost()
-                    .icon(IconName::PanelLeft)
-                    .when(self.show_list, |b| b.primary())
-                    .tooltip("显示/隐藏列表")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_list = !this.show_list;
-                        this.save_settings();
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Button::new("toggle-chart")
-                    .ghost()
-                    .icon(IconName::PanelRight)
-                    .when(self.show_chart, |b| b.primary())
-                    .tooltip("显示/隐藏图表")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_chart = !this.show_chart;
-                        this.save_settings();
-                        cx.notify();
-                    })),
-            )
-            // 新版本提示只由 check-update 按钮承担（高亮 + tooltip），
-            // 不再额外渲染一个 badge，避免标题栏出现两个相同提示。
             // macOS uses AppKit's native traffic lights; drawing our own
             // buttons as well would give the window two sets of controls.
             .when(!platform::uses_native_traffic_lights(), |this| {
@@ -2574,7 +2554,7 @@ impl TreeszApp {
             })
     }
 
-    fn render_infobar(&self) -> impl IntoElement {
+    fn render_infobar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (total, files, dirs) = match &self.root {
             Some(root) => (root.size, root.files, root.dirs),
             None => (0, 0, 0),
@@ -2593,85 +2573,95 @@ impl TreeszApp {
             .flex()
             .items_center()
             .gap_3()
-            .h(px(26.))
+            .h(px(34.))
             .px_3()
             .flex_shrink_0()
             .border_b_1()
             .border_color(line())
             .bg(shell_bg())
-            .child(metric("占用", human_size(total), accent()))
+            .when(self.tools.external,|bar|bar.child(div().text_color(ink_soft()).child(self.tr("只读","Read only","읽기 전용"))))
+            .child(Button::new("allocation-mode").ghost().xsmall()
+                .child(if self.allocated { self.tr("磁盘占用 ⇄","Allocated ⇄","할당 ⇄") } else { self.tr("逻辑大小 ⇄","Logical ⇄","크기 ⇄") })
+                .tooltip("切换统计方式并重新扫描。磁盘占用模式较慢，硬链接仅按路径排序第一项计入。")
+                .disabled(self.tools.external || self.scanning || self.validation.is_some())
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if let Some(root) = &this.root {
+                        this.scan_mode(root.path.to_string_lossy().into_owned(), !this.allocated, window, cx);
+                    } else {
+                        this.allocated = !this.allocated;
+                        cx.notify();
+                    }
+                })))
+            .child(div().text_color(accent()).child(human_size(total)))
+            .when(self.allocated && !self.tools.external, |bar| bar.child(format!("去重 {} 项", self.duplicates)))
             .child(sep())
-            .child(metric("文件", human_count(files), ink()))
+            .child(metric(self.tr("文件","Files","파일"), human_count(files), ink()))
             .child(sep())
-            .child(metric("文件夹", human_count(dirs), ink()))
+            .child(metric(self.tr("文件夹","Folders","폴더"), human_count(dirs), ink()))
             .child(sep())
             .child(metric(
-                "用时",
+                self.tr("用时","Time","시간"),
                 format!("{:.2}s", self.scan_elapsed.as_secs_f64()),
                 ink_soft(),
             ))
-            .child(div().flex_1())
-            .child(
-                div()
-                    .truncate()
-                    .text_color(ink_faint())
-                    .child(
-                        self.root_path
-                            .as_ref()
-                            .map(|p| p.to_string_lossy().into_owned())
-                            .unwrap_or_default(),
-                    ),
-            )
+            .child(div().flex_1().min_w_0())
+            .when(!self.tools.external && !self.config.exclusions.is_empty(),|bar|bar.child(
+                Button::new("rules-enabled").ghost().xsmall().child(self.tr("已排除","Exclusions on","제외 중"))
+                    .tooltip(self.config.exclusions.clone())
+                    .on_click(cx.listener(|app,_,w,cx|app.toggle_exclusions(w,cx)))))
+            .when(!self.tools.external,|bar|bar.child(self.refresh_controls(cx)))
     }
 
     /// Left panel: tab strip, optional controls, column header and the active table.
-    fn render_left_panel(&self, analysis: AnalysisData, cx: &mut Context<Self>) -> impl IntoElement {
-        let body = match analysis {
-            AnalysisData::Tree(rows) => div()
-                .flex()
-                .flex_col()
-                .children(
-                    rows.iter()
-                        .enumerate()
-                        .map(|(index, row)| self.render_row(row, index, cx))
-                        .collect::<Vec<_>>(),
-                )
-                .into_any_element(),
-            AnalysisData::Files(entries) => div()
-                .flex()
-                .flex_col()
-                .children(
-                    entries
-                        .iter()
-                        .enumerate()
-                        .map(|(index, entry)| self.render_file_row(entry, index, cx))
-                        .collect::<Vec<_>>(),
-                )
-                .into_any_element(),
-            AnalysisData::Extensions(stats) => div()
-                .flex()
-                .flex_col()
-                .children(
-                    stats
-                        .iter()
-                        .enumerate()
-                        .map(|(index, stat)| self.render_extension_row(stat, index, cx))
-                        .collect::<Vec<_>>(),
-                )
-                .into_any_element(),
-            AnalysisData::Ages(buckets) => div()
-                .flex()
-                .flex_col()
-                .children(
-                    buckets
-                        .iter()
-                        .enumerate()
-                        .map(|(index, bucket)| self.render_age_row(bucket, index, cx))
-                        .collect::<Vec<_>>(),
-                )
-                .into_any_element(),
+    fn render_left_panel(&self, analysis: Arc<AnalysisData>, cx: &mut Context<Self>) -> impl IntoElement {
+        let count = match analysis.as_ref() {
+            AnalysisData::Tree(rows) => rows.len(),
+            AnalysisData::Files(rows) => rows.len(),
+            AnalysisData::Extensions(rows) => rows.len(),
+            AnalysisData::Ages(rows) => rows.len(),
         };
+        let body = uniform_list("analysis-list", count,
+            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                range.map(|i| match analysis.as_ref() {
+                    AnalysisData::Tree(rows) => this.render_row(&rows[i], i, cx),
+                    AnalysisData::Files(rows) => this.render_file_row(&rows[i], i, cx),
+                    AnalysisData::Extensions(rows) => this.render_extension_row(&rows[i], i, cx),
+                    AnalysisData::Ages(rows) => this.render_age_row(&rows[i], i, cx),
+                }).collect::<Vec<_>>()
+            }))
+            .track_scroll(&self.list_scroll)
+            .size_full();
 
+        let minimum = self.panel_tab.table_min(self.config.col_visible, |id| self.col_width(id));
+        let filtered = self.panel_tab == PanelTab::Tree && !self.filter_input.read(cx).value().trim().is_empty();
+        let message = if self.pending.is_some() {
+            self.tr("正在分析…", "Analyzing…", "분석 중…")
+        } else if self.scanning && self.root.is_none() {
+            self.tr("正在扫描…", "Scanning…", "스캔 중…")
+        } else if filtered {
+            self.tr("没有匹配的文件或目录", "No matching files or folders", "일치하는 파일 또는 폴더가 없습니다")
+        } else if self.panel_tab == PanelTab::OldFiles {
+            self.tr("没有符合条件的文件，请调整大小或天数", "Try a smaller size or fewer days", "크기 또는 일수를 줄여 보세요")
+        } else {
+            self.tr("暂无数据", "No data", "데이터 없음")
+        };
+        let rows = div().flex_1().min_h_0().overflow_hidden().relative();
+        let rows = if self.pending.is_some() || count == 0 {
+            rows.child(div().flex().items_center().gap_2().p_3().text_color(ink_soft())
+                .child(message)
+                .when(filtered && self.pending.is_none(), |d| d.child(
+                    Button::new("clear-empty-filter").small().ghost()
+                        .child(self.tr("清除筛选", "Clear filter", "필터 지우기"))
+                        .on_click(cx.listener(|app, _, w, cx| {
+                            app.set_filter("", w, cx);
+                        }))
+                )))
+        } else {
+            rows.child(body).child(gpui_kit::component::scroll::Scrollbar::vertical(&self.list_scroll))
+        };
+        // Share one horizontal viewport so the header and virtual rows never drift apart.
+        let table = div().w_full().h_full().min_w(px(minimum)).flex().flex_col()
+            .child(self.render_analysis_header(cx)).child(rows);
         div()
             .flex()
             .flex_col()
@@ -2680,18 +2670,11 @@ impl TreeszApp {
             .bg(panel_bg())
             .child(self.render_tab_strip(cx))
             .child(self.render_analysis_controls(cx))
-            .child(self.render_analysis_header(cx))
             .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .size_full()
-                            .overflow_y_scrollbar()
-                            .child(body),
-                    ),
+                div().relative().flex_1().min_h_0().min_w_0().w_full().overflow_hidden()
+                    .child(div().id("table-viewport").size_full().overflow_x_scroll()
+                        .track_scroll(&self.table_scroll).child(table))
+                    .horizontal_scrollbar(&self.table_scroll),
             )
     }
 
@@ -2705,7 +2688,7 @@ impl TreeszApp {
         div()
             .flex()
             .items_center()
-            .h(px(30.))
+            .h(px(34.))
             .flex_shrink_0()
             .border_b_1()
             .border_color(line())
@@ -2725,28 +2708,14 @@ impl TreeszApp {
                     .hover(|style| style.bg(panel_alt()).text_color(ink()))
                     .text_color(if active { accent() } else { ink_faint() })
                     .child(Icon::new(tab.icon()).xsmall())
-                    .child(tab.label())
+                    .child(match tab {PanelTab::Tree=>self.tr(tab.label(),"Tree","폴더"),PanelTab::TopFiles=>self.tr(tab.label(),"Largest","큰 파일"),PanelTab::OldFiles=>self.tr(tab.label(),"Old","오래된 파일"),PanelTab::Distribution=>self.tr(tab.label(),"Stats","분포")})
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.panel_tab = tab;
+                        this.table_scroll = ScrollHandle::new();
+                        this.list_scroll = UniformListScrollHandle::new();
                         cx.notify();
                     }))
             }))
-            .child(div().flex_1())
-            .child(
-                div()
-                    .px_3()
-                    .text_xs()
-                    .text_color(ink_faint())
-                    .child(match self.panel_tab {
-                        PanelTab::Tree => "目录树",
-                        PanelTab::TopFiles => "占用最大的文件",
-                        PanelTab::OldFiles => "可清理候选",
-                        PanelTab::Distribution => match self.dist_mode {
-                            DistMode::Extension => "按扩展名",
-                            DistMode::Age => "按修改时间",
-                        },
-                    }),
-            )
     }
 
     /// Contextual controls for the active analysis tab. Every option is drawn
@@ -2802,16 +2771,7 @@ impl TreeszApp {
             |text: &'static str| div().flex_shrink_0().text_color(ink_faint()).child(text);
 
         match self.panel_tab {
-            PanelTab::Tree => row()
-                .border_b_1()
-                .border_color(line())
-                .child(
-                    div()
-                        .truncate()
-                        .text_color(ink_faint())
-                        .child("点击列标题排序 · 标题栏过滤框按名称检索"),
-                )
-                .into_any_element(),
+            PanelTab::Tree => self.filter_bar(cx),
             PanelTab::TopFiles => row()
                 .border_b_1()
                 .border_color(line())
@@ -2969,22 +2929,7 @@ impl TreeszApp {
 
     /// Column header. Right-clicking it opens the per-table column picker.
     fn render_analysis_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let all = ColumnId::all();
-        let file_cols = [
-            ColumnId::Size,
-            ColumnId::Ratio,
-            ColumnId::Date,
-            ColumnId::Type,
-            ColumnId::Created,
-            ColumnId::Accessed,
-        ];
-        let dist_cols = [ColumnId::Count, ColumnId::Size, ColumnId::Ratio];
-        let columns: Vec<ColumnId> = match self.panel_tab {
-            PanelTab::Tree => &all[..],
-            PanelTab::TopFiles | PanelTab::OldFiles => &file_cols[..],
-            PanelTab::Distribution => &dist_cols[..],
-        }
-        .to_vec();
+        let columns = self.panel_tab.columns();
         let weak = cx.weak_entity();
 
         let mut cells = Vec::new();
@@ -3019,8 +2964,8 @@ impl TreeszApp {
         }
 
         let first = match self.panel_tab {
-            PanelTab::Tree => "名称",
-            PanelTab::TopFiles | PanelTab::OldFiles => "文件",
+            PanelTab::Tree => self.tr("名称","Name","이름"),
+            PanelTab::TopFiles | PanelTab::OldFiles => self.tr("文件","File","파일"),
             PanelTab::Distribution => {
                 if self.dist_mode == DistMode::Extension {
                     "类型"
@@ -3040,7 +2985,7 @@ impl TreeszApp {
         let first_cell = div()
             .id("sort-header-name")
             .flex_1()
-            .min_w_0()
+            .min_w(px(NAME_MIN))
             .pl_3()
             .truncate()
             .when(sortable_first, |this| {
@@ -3053,6 +2998,8 @@ impl TreeszApp {
 
         div()
             .id("analysis-header")
+            .w_full()
+            .overflow_hidden()
             .flex()
             .items_center()
             .h(px(24.))
@@ -3062,7 +3009,7 @@ impl TreeszApp {
             .bg(shell_bg())
             .text_color(ink_faint())
             .context_menu(move |menu, _, _| {
-                build_column_menu(menu, weak.clone(), &columns)
+                build_column_menu(menu, weak.clone(), columns)
             })
             .child(first_cell)
             .children(self.header_cells(cells, cx))
@@ -3080,22 +3027,20 @@ impl TreeszApp {
             short_date(entry.modified)
         };
 
-        let weak = cx.weak_entity();
-        let menu_path = entry.path.clone();
+        let menu = self.file_menu(entry.path.clone(), false, cx);
         div()
             .id(("analysis-file-row", index))
+            .w_full()
+            .overflow_hidden()
             .h(px(ROW_HEIGHT))
             .flex()
             .items_center()
             .bg(panel_bg())
             .hover(|style| style.bg(panel_alt()))
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.selected = Some(path.clone());
-                cx.notify();
+                this.focus_item(path.clone(),cx);
             }))
-            .context_menu(move |menu, _, _| {
-                build_file_context_menu(menu, weak.clone(), menu_path.clone(), false)
-            })
+            .context_menu(menu)
             .child(
                 div()
                     .w(px(16.))
@@ -3107,7 +3052,7 @@ impl TreeszApp {
             .child(
                 div()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(px(NAME_MIN - 16.))
                     .px_2()
                     .truncate()
                     .child(entry.name.clone()),
@@ -3145,6 +3090,8 @@ impl TreeszApp {
         let tint = tone_color(stat.tone, 0.62);
         div()
             .id(("extension-row", index))
+            .w_full()
+            .overflow_hidden()
             .h(px(ROW_HEIGHT))
             .flex()
             .items_center()
@@ -3167,7 +3114,7 @@ impl TreeszApp {
             .child(
                 div()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(px(NAME_MIN - 18.))
                     .px_2()
                     .truncate()
                     .child(format!(".{}", stat.ext)),
@@ -3196,6 +3143,8 @@ impl TreeszApp {
         let tint = tone_color(bucket.tone, 0.62);
         div()
             .id(("age-row", index))
+            .w_full()
+            .overflow_hidden()
             .h(px(ROW_HEIGHT))
             .flex()
             .items_center()
@@ -3212,7 +3161,7 @@ impl TreeszApp {
             .child(
                 div()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(px(NAME_MIN - 18.))
                     .px_2()
                     .truncate()
                     .child(bucket.label),
@@ -3238,17 +3187,6 @@ impl TreeszApp {
     }
 
     fn render_row(&self, row: &Row, index: usize, cx: &mut Context<Self>) -> AnyElement {
-        if row.note {
-            return div()
-                .id(("treesz-note", index))
-                .h(px(ROW_HEIGHT))
-                .flex()
-                .items_center()
-                .px_3()
-                .text_color(ink_faint())
-                .child(row.name.clone())
-                .into_any_element();
-        }
         let selected = self
             .selected
             .as_deref()
@@ -3268,11 +3206,12 @@ impl TreeszApp {
         let path = row.path.clone();
         let is_dir = row.is_dir;
         let expanded = self.expanded.contains(&row.path);
-        let weak = cx.weak_entity();
-        let menu_path = row.path.clone();
+        let menu = self.file_menu(row.path.clone(), is_dir, cx);
 
         div()
             .id(("treesz-row", index))
+            .w_full()
+            .overflow_hidden()
             .h(px(ROW_HEIGHT))
             .flex()
             .items_center()
@@ -3285,45 +3224,46 @@ impl TreeszApp {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.select(path.clone(), is_dir, cx);
             }))
-            .context_menu(move |menu, _, _| {
-                build_file_context_menu(menu, weak.clone(), menu_path.clone(), is_dir)
-            })
+            .context_menu(menu)
             .child(
-                div()
-                    .w(px(2.))
-                    .h_full()
-                    .flex_shrink_0()
-                    .bg(if selected { accent() } else { hsl(0.0, 0.0, 1.0, 0.0) }),
-            )
-            .child(
-                div()
-                    .w(px(indent))
-                    .flex_shrink_0()
-                    .flex()
-                    .justify_center()
-                    .text_color(ink_faint())
-                    .child(if row.expandable {
-                        if expanded { "▾" } else { "▸" }
-                    } else {
-                        ""
-                    }),
-            )
-            .child(
-                div()
-                    .w(px(16.))
-                    .flex_shrink_0()
-                    .flex()
-                    .justify_center()
-                    .child(Icon::new(icon).xsmall().text_color(tint)),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .px_2()
-                    .truncate()
-                    .text_color(ink())
-                    .child(row.name.clone()),
+                div().flex().items_center().h_full().flex_1().min_w(px(NAME_MIN)).overflow_hidden()
+                    .child(
+                        div()
+                            .w(px(2.))
+                            .h_full()
+                            .flex_shrink_0()
+                            .bg(if selected { accent() } else { hsl(0.0, 0.0, 1.0, 0.0) }),
+                    )
+                    .child(
+                        div()
+                            .w(px(indent))
+                            .flex_shrink_0()
+                            .flex()
+                            .justify_center()
+                            .text_color(ink_faint())
+                            .child(if row.expandable {
+                                if expanded { "▾" } else { "▸" }
+                            } else {
+                                ""
+                            }),
+                    )
+                    .child(
+                        div()
+                            .w(px(16.))
+                            .flex_shrink_0()
+                            .flex()
+                            .justify_center()
+                            .child(Icon::new(icon).xsmall().text_color(tint)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .px_2()
+                            .truncate()
+                            .text_color(ink())
+                            .child(row.name.clone()),
+                    ),
             )
             .children(self.col_cells(vec![
                 self.text_cell(ColumnId::Size, human_size(row.size), true, true, ink()),
@@ -3396,8 +3336,7 @@ impl TreeszApp {
         };
         let path = info.path.clone();
         let is_dir = info.is_dir;
-        let weak = cx.weak_entity();
-        let menu_path = info.path.clone();
+        let menu = self.file_menu(info.path.clone(), is_dir, cx);
         let label = if tile.w > 0.12 && tile.h > 0.11 {
             info.name.clone()
         } else {
@@ -3444,19 +3383,9 @@ impl TreeszApp {
                 }
             }))
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.selected = Some(path.clone());
-                this.hover_tile = None;
-                if is_dir {
-                    this.touch_view();
-                    this.treemap_parent = Some(path.clone());
-                    this.expanded.insert(path.clone());
-                    this.push_nav(path.clone());
-                }
-                cx.notify();
+                this.focus_item(path.clone(),cx);
             }))
-            .context_menu(move |menu, _, _| {
-                build_file_context_menu(menu, weak.clone(), menu_path.clone(), is_dir)
-            })
+            .context_menu(menu)
             .child(
                 div()
                     .flex()
@@ -3555,12 +3484,17 @@ impl TreeszApp {
     }
 
     fn status_text(&self) -> impl IntoElement {
-        let text = if self.scanning {
+        let text = if self.page()==Page::Home && !self.scanning && self.validation.is_none() {
+            if self.root.is_some() || self.tools.results.is_some(){self.tr("Ctrl+2 返回扫描结果","Ctrl+2 for results","Ctrl+2 결과 보기").to_string()}
+            else{self.tr("选择磁盘或目录开始扫描","Choose a drive or folder","드라이브 또는 폴더 선택").to_string()}
+        }else if self.validation.is_some() { "正在检查目录…".to_string() } else if self.scanning {
             format!(
-                "正在扫描 · {:.1}s · 已读取 {} 项 ({})",
+                "正在扫描 · {:.1}s · 已读取 {} 项 ({}) · {} 项/秒 · {} 项异常",
                 self.scan_elapsed.as_secs_f64(),
                 human_count(self.progress),
-                human_size(self.progress_bytes)
+                human_size(self.progress_bytes),
+                human_count((self.progress as f64 / self.scan_elapsed.as_secs_f64().max(0.1)) as u64),
+                self.errors
             )
         } else if let Some(root) = &self.root {
             format!(
@@ -3578,7 +3512,7 @@ impl TreeszApp {
         } else {
             "就绪 — 等待选择目录".to_string()
         };
-        div().text_color(ink_soft()).child(text)
+        div().min_w_0().truncate().text_color(ink_soft()).child(text)
     }
 }
 
@@ -3658,6 +3592,7 @@ fn download_release_to_disk(
     version: &str,
     asset_name: &str,
     url: &str,
+    digest:&str,
     progress: &DownloadProgress,
 ) -> Result<PathBuf, String> {
     let client = reqwest::blocking::Client::builder()
@@ -3676,7 +3611,13 @@ fn download_release_to_disk(
         .total
         .store(response.content_length().unwrap_or(0), Ordering::Relaxed);
 
+    use sha2::Digest;
+    let mut hash=sha2::Sha256::new();
     let dir = download_dir();
+    if let Some(len)=response.content_length(){
+        integrity::space(&dir,len)?;
+        integrity::space(&std::env::temp_dir(),len.saturating_mul(4))?;
+    }
     let file_name = safe_asset_filename(asset_name, version);
     let dest = dir.join(&file_name);
     let temp = dir.join(format!("{file_name}.part"));
@@ -3690,12 +3631,17 @@ fn download_release_to_disk(
         if read == 0 {
             break;
         }
+        hash.update(&buffer[..read]);
         file.write_all(&buffer[..read])
             .map_err(|err| format!("写入下载文件失败：{}", err))?;
         progress.done.fetch_add(read as u64, Ordering::Relaxed);
     }
     file.flush().map_err(|err| format!("写入下载文件失败：{}", err))?;
     drop(file);
+    if let Err(err)=integrity::check(hash,digest,url,&client){
+        let _=std::fs::remove_file(&temp);
+        return Err(err);
+    }
     if dest.exists() {
         let _ = std::fs::remove_file(&dest);
     }
@@ -3708,6 +3654,8 @@ fn download_release_to_disk(
 struct GithubAsset {
     name: String,
     browser_download_url: String,
+    #[serde(default)]
+    digest:Option<String>,
 }
 
 /// Release zip suffix for the platform the binary was built for.
@@ -3796,11 +3744,13 @@ fn check_latest_release(current: &str) -> UpdateCheck {
         return UpdateCheck::UpToDate;
     }
     if version_is_newer(&release.tag_name, current) {
-        let asset = pick_release_asset(&release.assets);
+        let asset = pick_release_asset(&release.assets).filter(|a|a.name.ends_with(release_asset_suffix())
+            && a.browser_download_url.starts_with("https://github.com/qalong/treesz/releases/download/"));
         UpdateCheck::Available {
             version: release.tag_name.trim_start_matches('v').to_string(),
             download_url: asset.map(|asset| asset.browser_download_url.clone()).unwrap_or_default(),
             asset_name: asset.map(|asset| asset.name.clone()).unwrap_or_default(),
+            digest:asset.and_then(|a|a.digest.clone()).unwrap_or_default(),
         }
     } else {
         UpdateCheck::UpToDate
@@ -4056,7 +4006,7 @@ fn main() {
         // 各平台遵循自己的窗口管理惯例：macOS 关闭窗口不退出（Cmd+Q 退出），
         // Windows / Linux 关闭最后一个窗口即退出。策略集中在 platform 层。
         .with_quit_mode(platform::quit_mode())
-        .with_assets(assets::Assets)
+        .with_assets(UiAssets)
         .run(|cx| {
             init(cx);
             // 注册退出 / 关窗快捷键与系统菜单（仅 macOS 需要显式注册）。
@@ -4076,6 +4026,7 @@ fn main() {
             };
             platform::apply_titlebar_policy(&mut options);
             open_window(options, cx, |window, cx| {
+                platform::configure_main_close(window, cx);
                 platform::restore_window_state(window, restore_maximized);
                 window.set_window_title("TreeSZ · 目录空间分析");
                 cx.new(|cx| TreeszApp::new(window, cx, config))
@@ -4095,6 +4046,7 @@ mod update_tests {
         GithubAsset {
             name: name.to_string(),
             browser_download_url: format!("https://example.com/{name}"),
+            digest:None,
         }
     }
 

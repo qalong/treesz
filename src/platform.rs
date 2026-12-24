@@ -56,6 +56,25 @@ pub fn quit_mode() -> QuitMode {
     }
 }
 
+/// The single Windows window must outlive pending accessibility queries.
+/// End the GPUI event loop before the native WM_CLOSE destroys its HWND.
+pub fn configure_main_close(window: &Window, cx: &App) {
+    if PLATFORM == Platform::Windows {
+        window.on_window_should_close(cx, |_, cx| {
+            cx.quit();
+            false
+        });
+    }
+}
+
+pub fn close_main(window: &mut Window, cx: &App) {
+    if PLATFORM == Platform::Windows {
+        cx.quit();
+    } else {
+        window.remove_window();
+    }
+}
+
 /// 更新包文件名后缀，按 OS + CPU 架构选择。
 pub fn release_asset_suffix() -> &'static str {
     match (PLATFORM, std::env::consts::ARCH) {
@@ -252,7 +271,7 @@ old={old}\n\
 new={new}\n\
 tmp={temp}\n\
 while kill -0 \"$pid\" 2>/dev/null; do sleep 0.2; done\n\
-if [ -d \"$old\" ]; then mv \"$old\" \"$old.old\" 2>/dev/null || rm -rf \"$old\"; fi\n\
+if [ -d \"$old\" ]; then [ ! -e \"$old.old\" ] && mv \"$old\" \"$old.old\" || exit 1; fi\n\
 if ! mv \"$new\" \"$old\"; then\n\
   [ -d \"$old.old\" ] && mv \"$old.old\" \"$old\"\n\
   exit 1\n\
@@ -284,8 +303,9 @@ old={old}\n\
 new={new}\n\
 tmp={temp}\n\
 while kill -0 \"$pid\" 2>/dev/null; do sleep 0.2; done\n\
-cp -f \"$new\" \"$old\" || exit 1\n\
-chmod +x \"$old\"\n\
+cp -p \"$old\" \"$old.bak\" || exit 1\n\
+cp -f \"$new\" \"$old\" || {{ cp -p \"$old.bak\" \"$old\"; exit 1; }}\n\
+chmod +x \"$old\" || {{ cp -p \"$old.bak\" \"$old\"; exit 1; }}\n\
 nohup \"$old\" >/dev/null 2>&1 &\n\
 rm -rf \"$tmp\"\n\
 rm -f \"$0\"\n",
@@ -311,8 +331,9 @@ old={old}\n\
 new={new}\n\
 tmp={temp}\n\
 while kill -0 \"$pid\" 2>/dev/null; do sleep 0.2; done\n\
-cp -f \"$new\" \"$old\" || exit 1\n\
-chmod +x \"$old\"\n\
+cp -p \"$old\" \"$old.bak\" || exit 1\n\
+cp -f \"$new\" \"$old\" || {{ cp -p \"$old.bak\" \"$old\"; exit 1; }}\n\
+chmod +x \"$old\" || {{ cp -p \"$old.bak\" \"$old\"; exit 1; }}\n\
 nohup \"$old\" >/dev/null 2>&1 &\n\
 rm -rf \"$tmp\"\n\
 rm -f \"$0\"\n",
@@ -338,14 +359,17 @@ set \"OLD={old}\"\n\
 set \"NEW={new}\"\n\
 set \"TMP={temp}\"\n\
 :wait\n\
-tasklist /FI \"PID eq %PID%\" 2>NUL | findstr /R \".\" >NUL\n\
+tasklist /FI \"PID eq %PID%\" 2>NUL | findstr /C:\" %PID% \" >NUL\n\
 if %ERRORLEVEL% EQU 0 (\n\
   ping -n 2 127.0.0.1 >NUL\n\
   goto wait\n\
 )\n\
-copy /Y \"%NEW%\" \"%OLD%\" >NUL\n\
-if %ERRORLEVEL% NEQ 0 goto cleanup\n\
-start \"\" \"%OLD%\"\n\
+copy /Y \"%OLD%\" \"%OLD%.bak\" >NUL || goto cleanup\n\
+copy /Y \"%NEW%\" \"%OLD%\" >NUL || goto rollback\n\
+start \"\" \"%OLD%\" || goto rollback\n\
+goto cleanup\n\
+:rollback\n\
+copy /Y \"%OLD%.bak\" \"%OLD%\" >NUL && start \"\" \"%OLD%\"\n\
 :cleanup\n\
 rmdir /S /Q \"%TMP%\" 2>NUL\n\
 del /F /Q \"%~f0\" 2>NUL\n",

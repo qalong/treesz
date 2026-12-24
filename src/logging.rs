@@ -51,7 +51,7 @@ fn mac_log_dirs_in(home: &Path) -> Vec<PathBuf> {
 
 /// Candidate log directories, in priority order. The executable directory is
 /// last on macOS so a bundled `.app` is never modified at runtime.
-fn log_dirs() -> Vec<PathBuf> {
+pub(crate) fn log_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     #[cfg(target_os = "macos")]
     if let Some(home) = std::env::var_os("HOME") {

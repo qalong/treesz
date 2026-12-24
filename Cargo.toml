@@ -1,6 +1,6 @@
 [package]
 name = "treesz"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 description = "TreeSZ - a fast, compact directory size analyzer built with Rust and GPUI"
 repository = "https://github.com/qalong/treesz"
@@ -12,6 +12,20 @@ rfd = "0.15"
 raw-window-handle = "0.6"
 reqwest = { version = "0.12", features = ["blocking", "json"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+notify = "8.2"
+tokio = { version = "1", features = ["rt", "time"] }
+tempfile = "3"
+regex = "1"
+chrono = "0.4"
+percent-encoding = "2"
+roxmltree = "0.21"
+sha2 = "0.10"
+ring = "0.17"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = ["Win32_System_Com", "Win32_UI_Shell"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Security", "Win32_System_SystemServices"] }
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3.0"

@@ -7112,15 +7112,27 @@ dependencies = [
 
 [[package]]
 name = "treesz"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
+ "chrono",
  "embed-resource",
  "gpui-kit",
+ "notify",
+ "percent-encoding",
  "raw-window-handle",
  "rayon",
+ "regex",
  "reqwest",
  "rfd",
+ "ring",
+ "roxmltree 0.21.2",
  "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "windows 0.62.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
