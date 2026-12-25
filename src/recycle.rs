@@ -18,16 +18,6 @@ pub struct Request {
 }
 
 pub fn eligible(root: &Path, path: &Path) -> bool {
-    if !root.is_absolute()
-        || path == root
-        || !path.starts_with(root)
-        || path.file_name().is_none()
-        || path
-            .components()
-            .any(|part| matches!(part, Component::ParentDir))
-    {
-        return false;
-    }
     #[cfg(windows)]
     {
         use std::path::Prefix;
@@ -49,7 +39,13 @@ pub fn eligible(root: &Path, path: &Path) -> bool {
             }
         }
     }
-    true
+    root.is_absolute()
+        && path != root
+        && path.starts_with(root)
+        && path.file_name().is_some()
+        && !path
+            .components()
+            .any(|part| matches!(part, Component::ParentDir))
 }
 
 impl Request {
@@ -214,6 +210,15 @@ fn send_to_trash(path: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::scanner::{ScanHandle, scan};
+
+    #[test]
+    fn only_strict_descendants_without_parent_segments_are_eligible() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert!(eligible(root, &root.join("folder/file")));
+        assert!(!eligible(root, root));
+        assert!(!eligible(root, &root.join("folder/../file")));
+        assert!(!eligible(Path::new("relative"), Path::new("relative/file")));
+    }
 
     #[test]
     fn target_must_be_a_scanned_descendant() {
